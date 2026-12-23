@@ -35,6 +35,30 @@ if command -v apt-get >/dev/null 2>&1; then
     fi
 fi
 
+# On Google Colab / GPU containers, libEGL_nvidia.so.0 is often mounted (e.g. /usr/lib64-nvidia)
+# without /usr/share/glvnd/egl_vendor.d/10_nvidia.json, causing libglvnd to fall back to Mesa llvmpipe.
+if command -v nvidia-smi >/dev/null 2>&1 && [ ! -f /usr/share/glvnd/egl_vendor.d/10_nvidia.json ]; then
+    NVIDIA_EGL="$(ldconfig -p 2>/dev/null | awk '/libEGL_nvidia\.so\.0/{print $NF; exit}' || true)"
+    if [ -z "${NVIDIA_EGL}" ]; then
+        for cand in /usr/lib64-nvidia/libEGL_nvidia.so.0 /usr/lib/x86_64-linux-gnu/libEGL_nvidia.so.0 /usr/local/nvidia/lib64/libEGL_nvidia.so.0; do
+            if [ -f "${cand}" ]; then
+                NVIDIA_EGL="${cand}"
+                break
+            fi
+        done
+    fi
+    if [ -n "${NVIDIA_EGL}" ]; then
+        echo "==> Registering NVIDIA EGL ICD (/usr/share/glvnd/egl_vendor.d/10_nvidia.json -> ${NVIDIA_EGL})..."
+        SUDO=""
+        if [ "$(id -u)" -ne 0 ] && command -v sudo >/dev/null 2>&1; then
+            SUDO="sudo"
+        fi
+        ${SUDO} mkdir -p /usr/share/glvnd/egl_vendor.d
+        printf '{\n  "file_format_version": "1.0.0",\n  "ICD": {\n    "library_path": "%s"\n  }\n}\n' "${NVIDIA_EGL}" \
+            | ${SUDO} tee /usr/share/glvnd/egl_vendor.d/10_nvidia.json >/dev/null
+    fi
+fi
+
 echo "==> Installing ashen-core in editable mode..."
 PIP_FLAGS=()
 if [ -z "${VIRTUAL_ENV:-}" ] && [ -z "${CONDA_PREFIX:-}" ] && [ "$(id -u)" -ne 0 ]; then

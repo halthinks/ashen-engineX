@@ -12,7 +12,7 @@ import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parent
-EXPECTED = "097f04468095d5868f47155aa639bd2f4b2eae66fc7de0db05ba5f50ca419ceb"
+EXPECTED = "13a04a6e712f6b93cb53cab084f7df83d10f8e45bd6e33d6d4f01be43fb5f537"
 
 
 def _is_reparse_point(path):
