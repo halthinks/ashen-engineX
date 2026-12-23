@@ -10,6 +10,8 @@ cd ashen-engineX
 bash scripts/setup_linux.sh
 ```
 
+> **Colab NVIDIA EGL note:** `scripts/setup_linux.sh` automatically detects `libEGL_nvidia.so.0` (e.g. under `/usr/lib64-nvidia/`) and registers `/usr/share/glvnd/egl_vendor.d/10_nvidia.json` so `libglvnd` uses hardware NVIDIA EGL rather than falling back to CPU `llvmpipe`.
+
 Or install manually:
 
 ```bash
@@ -27,7 +29,7 @@ ashen doctor
 
 On Linux, `ashen_core.Renderer` automatically selects the best standalone OpenGL 3.3 backend:
 
-1. **EGL (`egl`)** — tried first. Works headlessly on NVIDIA GPUs (Google Colab T4/L4/A100/H100, CUDA servers) and Mesa EGL (`llvmpipe`) on CPU-only InstaBox VMs without `DISPLAY`.
+1. **EGL (`egl`)** — tried first. Works headlessly on NVIDIA GPUs (Google Colab T4/L4/A100/H100, RTX PRO 6000 Blackwell, CUDA servers) and Mesa EGL (`llvmpipe`) on CPU-only Linux VMs without `DISPLAY`.
 2. **X11/GLX (`default`)** — tried if `DISPLAY` is set and EGL is unavailable.
 3. **OSMesa (`osmesa`)** — pure software fallback if installed.
 
@@ -70,6 +72,29 @@ with Renderer(1920, 1080) as r:
 
 encode_mp4("./frames", "./promo.mp4", fps=24, crf=17)
 ```
+
+## Streaming true 8K UHD (`7680×4320`) directly to `hevc_nvenc`
+
+For multi-minute 8K renders, piping raw RGB frames directly into `ffmpeg` with `hevc_nvenc` avoids writing hundreds of gigabytes of intermediate PNGs to disk:
+
+```bash
+ffmpeg -y \
+  -f rawvideo -vcodec rawvideo -pix_fmt rgb24 -s 7680x4320 -r 24 -i - \
+  -c:v hevc_nvenc -preset p4 -rc vbr -cq 19 -b:v 90M -maxrate 135M -bufsize 180M \
+  -pix_fmt yuv420p -tag:v hvc1 -movflags +faststart \
+  output_8k.mp4
+```
+
+## Verified GPU benchmarks & 8K UHD report card
+
+All runs below were executed end-to-end on headless Linux via OpenGL 3.3 EGL:
+
+| Environment | GPU / Driver | Workload | Resolution & Length | Result / Throughput |
+|---|---|---|---|---|
+| **InstaBox (`pro6000`)** | NVIDIA RTX PRO 6000 Blackwell (`97,887 MiB` VRAM, driver `595.112.07`) | Instanced 3D hardware odyssey (`20,212` instanced primitives: `17,487` cubes + `2,725` cylinders) + HEVC NVENC + stereo AAC mux | `7680×4320` @ `24 fps` (`4,320` frames = `180.00s`) | **`9.08 fps`** (`301.25 MP/s`), `476.0s` render + `10.0s` mux = **`486.0s`**, `2,513.20 MiB` (`117.12 Mbps`) |
+| **Google Colab L4** | NVIDIA L4 (`GL_VERSION 3.3.0 NVIDIA 580.82.07`, `GL_MAX_SAMPLES 64`) | 4 × 30s 8K hardware & multiphysics demos (HEVC) | `7680×4320` @ `24 fps` (`720` frames = `30.0s` each) | All 4 MP4s (`185.4–235.1 MB`, `51.8–65.7 Mbps`) + 4 × 8K hero PNGs SHA-256 verified |
+| **Google Colab L4** | NVIDIA L4 (fresh `main` clone) | `ashen doctor` + `24/24` unit tests + 5s `1080p` procedural flyover (`4×` MSAA, `2048` shadow map) | `1920×1080` @ `24 fps` (`120` frames = `5.0s`) | Tests `24/24` in `1.71s`; render `31.50s` + H.264 encode `3.90s` (`35.4s` total, `4.47 MB`) |
+| **Headless Debian Linux** | Mesa EGL `llvmpipe` (CPU-only) | `ashen doctor` + full test suite | `shadow_changed_pixels: 1416` | **`24/24` passing** (`16/16` `tests/`, `3/3` `test_ordered.py`, `5/5` `test_first_shot.py`) |
 
 ## Running tests
 
