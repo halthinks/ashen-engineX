@@ -4,7 +4,8 @@ One opaque WebP key frame contains one raw VP8 picture. Store those pictures
 directly in a seekable WebM. One cluster per picture keeps memory independent
 of running time. No command shell, installed codec, server or network.
 """
-from hashlib import file_digest, sha256
+import hashlib
+from hashlib import sha256
 from pathlib import Path
 from html import escape
 from urllib.parse import quote
@@ -32,7 +33,7 @@ def picture(files, size):
     canvas = Image.new('RGB', (size[0]*len(files), size[1]))
     for i, path in enumerate(files):
         with Image.open(path) as source:
-            if source.format != 'PNG' or source.size not in [(1280,720),(1920,1080),(640,360)]:
+            if source.format != 'PNG' or source.size[0] <= 0 or source.size[1] <= 0 or source.size[0] % 2 or source.size[1] % 2:
                 raise ValueError("Check picture size and format")
             canvas.paste(source.convert('RGB').resize(size, Image.Resampling.LANCZOS), (i*size[0], 0))
     stream = io.BytesIO()
@@ -79,7 +80,12 @@ def write_movie(stream, rows, fps, size):
 
 def digest(p):
     with p.open('rb') as f:
-        return file_digest(f, 'sha256').hexdigest()
+        if hasattr(hashlib, 'file_digest'):
+            return hashlib.file_digest(f, 'sha256').hexdigest()
+        h = sha256()
+        for chunk in iter(lambda: f.read(1 << 16), b''):
+            h.update(chunk)
+        return h.hexdigest()
 
 
 def movie(root, rows, fps, size=(960,540)):
@@ -294,5 +300,3 @@ if(film&&v.canPlayType('video/webm; codecs="vp8"')){
 }else fallback()
 })()
 """
-
-

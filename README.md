@@ -1,5 +1,7 @@
 # Ashen Engine
 
+**Linux, Google Colab GPUs & InstaBox** · Supported natively via headless EGL (`ashen doctor`, `scripts/setup_linux.sh`, and [LINUX.md](LINUX.md)).
+
 **What would you like the audience to see?** Describe a shot in your own language. You can start with your own idea or try a film below.
 
 Give a trusted assistant on your Windows PC the repository link and your idea. With your permission it can read this page and [ONBOARDING.md](ONBOARDING.md) and help you get the named downloads. Already have the files or a project? Open that folder instead.
