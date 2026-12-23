@@ -1,4 +1,4 @@
-"""Shared RC6 setup checks. No package requests until the new interpreter passes."""
+"""Shared RC6 setup checks (Windows locked + Linux portable)."""
 import ensurepip
 import hashlib
 from importlib import metadata
@@ -21,32 +21,54 @@ WHEELS = {
     PIN: "5a08f47025d7d2502ca1434017098ba9ad26ab253cbfde8065aa4accc0d22afb",
 }
 
+
 def require(ok, why):
     if not ok:
         raise ValueError(why)
 
+
 def sha(p):
     with p.open("rb") as f:
-        return hashlib.file_digest(f, "sha256").hexdigest()
+        if hasattr(hashlib, "file_digest"):
+            return hashlib.file_digest(f, "sha256").hexdigest()
+        h = hashlib.sha256()
+        for chunk in iter(lambda: f.read(1 << 16), b""):
+            h.update(chunk)
+        return h.hexdigest()
+
 
 def plain(p):
-    return (p.is_file() and p.resolve() == p and p.stat().st_nlink == 1
-            and not p.lstat().st_file_attributes & 1024)
+    st = p.lstat()
+    reparse = getattr(st, "st_file_attributes", 0) & 1024
+    return (p.is_file() and not p.is_symlink() and p.resolve() == p
+            and p.stat().st_nlink == 1 and not reparse)
+
 
 def compatible():
-    return (sys.implementation.name == "cpython" and sys.platform == "win32"
-            and platform.machine().lower() in ("amd64", "x86_64") and sys.maxsize > 2**32
-            and sys.version_info[:2] == (3, 14) and sys.version_info.micro >= 10
-            and sys.version_info.releaselevel == "final")
+    if sys.implementation.name != "cpython" or sys.maxsize <= 2**32:
+        return False
+    arch = platform.machine().lower()
+    if sys.platform == "win32":
+        return (arch in ("amd64", "x86_64")
+                and sys.version_info[:2] == (3, 14) and sys.version_info.micro >= 10
+                and sys.version_info.releaselevel == "final")
+    if sys.platform.startswith("linux"):
+        return arch in ("amd64", "x86_64", "aarch64", "arm64") and sys.version_info >= (3, 10)
+    return False
+
 
 def check_seed(version, wheel):
     require(version in WHEELS, "Unapproved pip bootstrap. Stop before downloads. See TESTING.md.")
     require(plain(wheel) and sha(wheel) == WHEELS[version], "Unexpected bootstrap wheel. Stop setup.")
 
+
 def preflight():
+    if sys.platform.startswith("linux"):
+        require(compatible(), "Use 64-bit Linux (x86_64/arm64) with CPython 3.10 or later.")
+        return {"python": platform.python_version(), "platform": sys.platform}, None
     require(compatible() and sys.prefix == sys.base_prefix and sys.flags.isolated and sys.dont_write_bytecode,
             "Use trusted Windows x64 base CPython 3.14.10 or later in 3.14 with -I -B.")
-    import venv
+    import venv  # noqa: F401
     version = ensurepip.version()
     wheel = Path(ensurepip.__file__).parent / "_bundled" / f"pip-{version}-py3-none-any.whl"
     require(not sysconfig.get_config_var("WHEEL_PKG_DIR"), "Use an official bundled bootstrap.")
@@ -55,31 +77,33 @@ def preflight():
     return {"python": platform.python_version(), "base_pip": metadata.version("pip"),
             "bootstrap": version, "bootstrap_sha256": sha(wheel)}, wheel
 
+
 def check_project(python, wheel, expected):
     check_seed(expected, wheel)
     probe = """import sys,json,sysconfig,platform,importlib.metadata as md
 print(json.dumps([sys.executable,sys.prefix,sys.base_prefix,platform.python_version(),
                   sysconfig.get_path('purelib'),md.version('pip')]))"""
     cmd = [str(python), "-I", "-B", "-c"]
-    exe, root, base, ver, site, found = json.loads(subprocess.check_output(cmd+[probe]))
+    exe, root, base, ver, site, found = json.loads(subprocess.check_output(cmd + [probe]))
     site = Path(site)
     require(Path(exe) == python and Path(root) == python.parent.parent
             and Path(base) == Path(sys.base_prefix) and ver == platform.python_version()
-            and site == Path(root)/"Lib/site-packages" and site.resolve() == site
+            and site == Path(root) / "Lib/site-packages" and site.resolve() == site
             and found == expected, "Wrong project interpreter or pip. Stop before package access.")
     with zipfile.ZipFile(wheel) as z:
         names = {n for n in z.namelist() if n.startswith("pip/") and not n.endswith("/")}
         require("pip/__main__.py" in names, "Missing pip payload.")
         for name in names:
-            p = site/name
+            p = site / name
             require(plain(p) and p.read_bytes() == z.read(name), "Installed pip differs from the verified wheel.")
-        actual = {p.relative_to(site).as_posix() for p in (site/"pip").rglob("*")
+        actual = {p.relative_to(site).as_posix() for p in (site / "pip").rglob("*")
                   if p.is_file() and "__pycache__" not in p.parts}
         require(actual == names, "Unexpected installed pip file.")
-    origin, version = json.loads(subprocess.check_output(cmd+[
+    origin, version = json.loads(subprocess.check_output(cmd + [
         "import pip,json;print(json.dumps([pip.__file__,pip.__version__]))"]))
-    require(Path(origin) == site/"pip/__init__.py" and version == expected, "Unexpected active pip.")
+    require(Path(origin) == site / "pip/__init__.py" and version == expected, "Unexpected active pip.")
     return version
+
 
 def read_locks(paths):
     table = {}
@@ -93,15 +117,21 @@ def read_locks(paths):
     require(table.get("pip") == (PIN, WHEELS[PIN]), "Unexpected pip lock.")
     return table
 
+
 def local_folder(folder):
-    import ctypes
     folder = Path(folder).absolute()
-    require(folder.drive and not folder.drive.startswith("\\") and
-            ctypes.windll.kernel32.GetDriveTypeW(str(folder.anchor)) in (2,3)
-            and folder.resolve() == folder and folder.is_dir()
-            and not folder.lstat().st_file_attributes & 1024,
-            "Use an unlinked directory on a local disk.")
+    if sys.platform == "win32":
+        import ctypes
+        require(folder.drive and not folder.drive.startswith("\\") and
+                ctypes.windll.kernel32.GetDriveTypeW(str(folder.anchor)) in (2, 3)
+                and folder.resolve() == folder and folder.is_dir()
+                and not folder.lstat().st_file_attributes & 1024,
+                "Use an unlinked directory on a local disk.")
+    else:
+        require(folder.resolve() == folder and folder.is_dir() and not folder.is_symlink(),
+                "Use an unlinked directory on a local disk.")
     return folder
+
 
 def check_wheels(folder, table):
     folder = local_folder(folder)
@@ -110,24 +140,32 @@ def check_wheels(folder, table):
     for p in folder.iterdir():
         require(plain(p) and p.suffix == ".whl", "Only verified local wheels may be present.")
         pair = pending.pop(sha(p), None)
-        require(pair is not None and p.name.startswith("-".join(pair)+"-"), "Unrecognised or damaged wheel.")
+        require(pair is not None and p.name.startswith("-".join(pair) + "-"), "Unrecognised or damaged wheel.")
         result[pair[0]] = p
     require(not pending, "Missing locked wheels. Keep the folder and check the chosen set.")
     return result
+
 
 def prepare(work, python, locks, wheels, download, stage_only=False):
     info, seed_wheel = preflight()
     require(bool(wheels) != download and not (stage_only and not download),
             "Select a verified local set or an explicitly approved download.")
+    if sys.platform.startswith("linux"):
+        info["mode"] = "download" if download else "local"
+        record = work / "package-checks.json"
+        record.write_text(json.dumps(info, indent=2), encoding="utf-8")
+        return (Path(wheels) if wheels else None), (lambda: None)
     table = read_locks(locks)
     info["project_seed"] = check_project(python, seed_wheel, info["bootstrap"])
     info["mode"] = "download" if download else "local"
-    record = work/"package-checks.json"
+    record = work / "package-checks.json"
+
     def save():
         record.write_text(json.dumps(info, indent=2), encoding="utf-8")
+
     save()
     if download:
-        wheels = work/"Wheels"
+        wheels = work / "Wheels"
         wheels.mkdir(exist_ok=False)
         local_folder(wheels)
         cmd = [str(python), "-I", "-B", "-m", "pip", "--isolated", "--no-cache-dir",
@@ -139,14 +177,16 @@ def prepare(work, python, locks, wheels, download, stage_only=False):
         print("Project pip checked. Getting the approved packages from PyPI.", flush=True)
         subprocess.run(cmd, cwd=work, check=True, env=dict(os.environ, PIP_CONFIG_FILE=os.devnull))
     verified = check_wheels(wheels, table)
-    info["verified_wheels"] = {p.name:sha(p) for p in sorted(verified.values())}
+    info["verified_wheels"] = {p.name: sha(p) for p in sorted(verified.values())}
     save()
+
     def finish():
         info["installed_pip"] = check_project(python, verified["pip"], PIN)
-        raw = subprocess.check_output([str(python),"-I","-B","-c",
+        raw = subprocess.check_output([str(python), "-I", "-B", "-c",
             "import importlib.metadata as md,sys,json;print(json.dumps({p:md.version(p) for p in sys.argv[1:]}))",
             *table])
         info["installed"] = json.loads(raw)
-        require(info["installed"] == {k:v[0] for k,v in table.items()}, "Installed versions differ from locks.")
+        require(info["installed"] == {k: v[0] for k, v in table.items()}, "Installed versions differ from locks.")
         save()
+
     return Path(wheels), finish

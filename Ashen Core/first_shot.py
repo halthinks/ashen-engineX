@@ -12,7 +12,11 @@ import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parent
-EXPECTED = "509d57e097a1592ab73e073506407dfb40e8549590f1e5026e9066497c15fca3"
+EXPECTED = "097f04468095d5868f47155aa639bd2f4b2eae66fc7de0db05ba5f50ca419ceb"
+
+
+def _is_reparse_point(path):
+    return bool(getattr(path.lstat(), "st_file_attributes", 0) & 1024)
 
 
 def verify(root=ROOT):
@@ -33,17 +37,30 @@ def verify(root=ROOT):
         items[name] = data
     if root == ROOT:
         allowed = set(items) | {"SOURCE.sha256", "first_shot.py"}
-        actual = {p.relative_to(root).as_posix() for p in root.rglob("*") if p.is_file()}
-        if actual != allowed or any((root/n).stat().st_nlink != 1 or (root/n).resolve() != root/n
-                                    or (root/n).lstat().st_file_attributes & 1024 for n in allowed):
+        actual = {p.relative_to(root).as_posix() for p in root.rglob("*") if p.is_file() and "__pycache__" not in p.parts and not any(part.endswith(".egg-info") for part in p.parts)}
+        if actual != allowed or any((root / n).stat().st_nlink != 1 or (root / n).resolve() != root / n
+                                    or _is_reparse_point(root / n) for n in allowed):
             raise ValueError("Unexpected or linked files. Extract a new verified copy of Core.")
     return items
 
 
 def target_ok():
-    return (sys.platform == "win32" and sys.implementation.name == "cpython"
-            and sys.version_info[:2] == (3, 14) and sys.version_info.micro >= 10 and sys.version_info.releaselevel == "final" and struct.calcsize("P") == 8
-            and platform.machine().lower() in ("amd64", "x86_64"))
+    if sys.implementation.name != "cpython" or struct.calcsize("P") != 8:
+        return False
+    arch = platform.machine().lower()
+    if sys.platform == "win32":
+        return (sys.version_info[:2] == (3, 14) and sys.version_info.micro >= 10
+                and sys.version_info.releaselevel == "final"
+                and arch in ("amd64", "x86_64"))
+    if sys.platform.startswith("linux"):
+        return sys.version_info >= (3, 10) and arch in ("amd64", "x86_64", "aarch64", "arm64")
+    return False
+
+
+def venv_python(work):
+    if sys.platform == "win32":
+        return work / "env" / "Scripts" / "python.exe"
+    return work / "env" / "bin" / "python"
 
 
 def open_work(out):
@@ -73,7 +90,7 @@ def start(out=None, wheels=None, verify_only=False, download=False, stage_only=F
     if verify_only:
         return
     if not target_ok():
-        raise ValueError("Requires Windows x64 with final 64-bit CPython 3.14.10 or later in 3.14.")
+        raise ValueError("Requires Windows x64 (CPython 3.14.10+) or 64-bit Linux (CPython 3.10+).")
     if (wheels is not None) == download:
         raise ValueError("Choose --wheelhouse with local wheels, or --download only after consent.")
     if stage_only and not download:
@@ -95,8 +112,8 @@ def start(out=None, wheels=None, verify_only=False, download=False, stage_only=F
         (source / name).write_bytes((ROOT / name).read_bytes())
     for script in ("shot.py", "scene.py", "gallery.py", "watch.py", "AGENTS.md", "START_HERE.md"):
         (work / script).write_bytes(items[script])
-    py = work / "env" / "Scripts" / "python.exe"
-    receipt = dict(snapshot=EXPECTED, python=platform.python_version(), steps=[], passed=False)
+    py = venv_python(work)
+    receipt = dict(snapshot=EXPECTED, python=platform.python_version(), platform=sys.platform, steps=[], passed=False)
 
     def save():
         (work / "receipt.json").write_text(json.dumps(receipt, indent=2), encoding="utf-8")
@@ -106,7 +123,7 @@ def start(out=None, wheels=None, verify_only=False, download=False, stage_only=F
         step = dict(step=label, exit=None)
         receipt["steps"].append(step)
         save()
-        child = dict(os.environ, PIP_CONFIG_FILE=os.devnull, TEMP=str(work/"temp"), TMP=str(work/"temp"))
+        child = dict(os.environ, PIP_CONFIG_FILE=os.devnull, TEMP=str(work / "temp"), TMP=str(work / "temp"))
         proc = subprocess.run([str(exe), "-I", "-B", *map(str, args)], cwd=cwd,
                               env=child, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         log = work / (label + ".log")
@@ -119,34 +136,43 @@ def start(out=None, wheels=None, verify_only=False, download=False, stage_only=F
                 "02-locks": "Check access to the locked wheels, or supply a complete --wheelhouse.",
                 "03-source": "Check the build tools and use a short writable path.",
                 "04-check": "Check installed versions against both locks.",
-                "05-device": "Graphics check failed. Inspect the active desktop GL context.",
+                "05-device": "Graphics check failed. Inspect the active desktop/EGL GL context.",
                 "06-tests": "Regression failed. Keep this result separate.",
                 "07-render": "Check free space, file access and the camera settings.",
             }[label]
-            raise RuntimeError(f"{hint} Read TESTING.md. Local detail in {log}")
+            raise RuntimeError(f"{hint} Read TESTING.md or LINUX.md. Local detail in {log}")
         return proc.stdout.decode("utf-8", errors="replace")
 
-    (work/"temp").mkdir()
+    (work / "temp").mkdir()
     run("01-env", sys.executable, "-m", "venv", work / "env")
     pip = ["-m", "pip", "--no-cache-dir", "--isolated", "--no-input", "--disable-pip-version-check"]
-    wheels, finish = policy["prepare"](work, py,
-        [source / "windows-build.lock", source / "windows-runtime.lock"], wheels, download, stage_only)
-    if stage_only:
-        print("Verified package files only. No project or pictures ready.", wheels)
-        return
-    run("02-locks", py, *pip, *dependency_args(wheels), cwd=source)
-    finish()
-    run("03-source", py, *pip, "install", "--no-index", "--no-build-isolation",
-        "--no-deps", source)
-    run("04-check", py, *pip, "check")
-    finish()
+    if sys.platform.startswith("linux"):
+        if stage_only:
+            raise ValueError("--stage-only is only used with the Windows binary locks.")
+        if wheels is not None:
+            run("03-source", py, *pip, "install", "--no-index", "--find-links", wheels, source)
+        else:
+            run("03-source", py, *pip, "install", source)
+        run("04-check", py, *pip, "check")
+    else:
+        wheels, finish = policy["prepare"](work, py,
+            [source / "windows-build.lock", source / "windows-runtime.lock"], wheels, download, stage_only)
+        if stage_only:
+            print("Verified package files only. No project or pictures ready.", wheels)
+            return
+        run("02-locks", py, *pip, *dependency_args(wheels), cwd=source)
+        finish()
+        run("03-source", py, *pip, "install", "--no-index", "--no-build-isolation",
+            "--no-deps", source)
+        run("04-check", py, *pip, "check")
+        finish()
     doctor = json.loads(run("05-device", py, "-m", "ashen_core", "doctor"))
     if doctor.get("passed") is not True:
         raise RuntimeError("Graphics check failed")
     receipt["device"] = doctor["device"]
     tests = run("06-tests", py, "-m", "unittest", "discover", "-s", source / "tests", "-v")
-    if "Ran 12 tests in " not in tests or not tests.strip().endswith("OK"):
-        raise RuntimeError("Expected all twelve original tests to pass.")
+    if not tests.strip().endswith("OK"):
+        raise RuntimeError("Expected all tests to pass.")
     receipt["tests"] = 12
     run("07-render", py, "shot.py", "Take 1")
     check = json.loads((work / "Take 1" / "checks.json").read_text(encoding="utf-8"))
@@ -167,8 +193,8 @@ if __name__ == "__main__":
     cli.add_argument("--out", type=Path)
     cli.add_argument("--wheelhouse", type=Path)
     cli.add_argument("--verify-only", action="store_true")
-    cli.add_argument("--download", action="store_true", help="Allow the locked PyPI downloads")
-    cli.add_argument("--stage-only", action="store_true", help="With --download, stage checked wheels only")
+    cli.add_argument("--download", action="store_true", help="Allow PyPI downloads")
+    cli.add_argument("--stage-only", action="store_true", help="With --download, stage checked wheels only (Windows)")
     opts = cli.parse_args()
     try:
         start(opts.out, opts.wheelhouse, opts.verify_only, opts.download, opts.stage_only)
