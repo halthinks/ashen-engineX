@@ -1,6 +1,6 @@
 # Ashen Engine
 
-**Linux, Google Colab GPUs & InstaBox** · Supported natively via headless EGL (`ashen doctor`, `scripts/setup_linux.sh`, and [LINUX.md](LINUX.md)).
+**Headless Linux, Google Colab GPUs & 8K NVENC (Fork)** · Supported natively via headless OpenGL 3.3 EGL (`ashen doctor`, `scripts/setup_linux.sh`, and [LINUX.md](LINUX.md)). Verified at **24/24 tests passing** on Mesa EGL and NVIDIA L4, and **9.08 fps sustained at true 8K UHD (`7680×4320`, `301.25 MP/s`)** on an NVIDIA RTX PRO 6000 Blackwell (`4,320` frames / `180.0s` HEVC NVENC + AAC audio in `8m 06s`). See [LINUX.md](LINUX.md#verified-gpu-benchmarks--8k-uhd-report-card) for the full benchmark report card and 8K streaming guide.
 
 **What would you like the audience to see?** Describe a shot in your own language. You can start with your own idea or try a film below.
 
