@@ -1,3 +1,5 @@
+# Modified in 2026 by halthinks (ashen-engineX 0.2.0) from Ashen Core 0.1.0rc6:
+# added --version, --backend, --device-index, sequence --mp4/--crf, and encode subcommand.
 """Console entry point for the installed renderer."""
 import argparse
 import json
@@ -8,7 +10,7 @@ import sys
 import moderngl
 import numpy as np
 
-from . import Camera, Renderer, Sun, encode_mp4, render_sequence, save_png
+from . import __version__, Camera, Renderer, Sun, encode_mp4, render_sequence, save_png
 from .examples import SCENES
 
 
@@ -19,6 +21,7 @@ def _add_gl_args(cmd):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="ashen")
+    parser.add_argument("--version", action="version", version=f"ashen-core {__version__}")
     sub = parser.add_subparsers(dest="command", required=True)
     doc_cmd = sub.add_parser("doctor", help="compile shaders, render a lit scene and verify shadow readback")
     _add_gl_args(doc_cmd)

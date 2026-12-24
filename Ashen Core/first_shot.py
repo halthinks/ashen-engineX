@@ -1,3 +1,5 @@
+# Modified in 2026 by halthinks (ashen-engineX 0.2.0) from Ashen Core 0.1.0rc6:
+# added 64-bit Linux CPython 3.10+ support, POSIX venv paths, and re-stamped SOURCE.sha256 manifest.
 """Verify Ashen, build a local environment and make your first Meridian take."""
 import argparse
 from hashlib import sha256
@@ -12,7 +14,7 @@ import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parent
-EXPECTED = "13a04a6e712f6b93cb53cab084f7df83d10f8e45bd6e33d6d4f01be43fb5f537"
+EXPECTED = "a6388f8a023a08a36e8d8696e4ebd24cd84516901cd82e283a147f93bab86c01"
 
 
 def _is_reparse_point(path):
@@ -173,7 +175,9 @@ def start(out=None, wheels=None, verify_only=False, download=False, stage_only=F
     tests = run("06-tests", py, "-m", "unittest", "discover", "-s", source / "tests", "-v")
     if not tests.strip().endswith("OK"):
         raise RuntimeError("Expected all tests to pass.")
-    receipt["tests"] = 12
+    import re as _re
+    _m = _re.search(r"Ran (\d+) tests in ", tests)
+    receipt["tests"] = int(_m.group(1)) if _m else 12
     run("07-render", py, "shot.py", "Take 1")
     check = json.loads((work / "Take 1" / "checks.json").read_text(encoding="utf-8"))
     if check["device"] != receipt["device"] or check["distinct_frames"] != 6:

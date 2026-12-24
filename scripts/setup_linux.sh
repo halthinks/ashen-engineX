@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# One-command Linux / Google Colab GPU / InstaBox setup for Ashen Engine Core.
+# One-command Linux / Google Colab GPU / Headless Cloud/Workstation VMs setup for Ashen Engine Core.
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 CORE_DIR="${REPO_ROOT}/Ashen Core"
 

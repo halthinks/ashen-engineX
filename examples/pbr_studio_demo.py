@@ -117,15 +117,18 @@ def main() -> None:
             total_frames = max(1, int(round(args.fps * args.seconds)))
             frames_dir = out_dir / "frames"
 
-            def _camera_at(i: int) -> Camera:
-                u = i / max(1, total_frames - 1)
-                scene.surface_time = u * args.seconds
+            duration = max(args.seconds, 1.0 / max(args.fps, 1))
+
+            def _frame_at(t: float) -> tuple[Scene, Camera]:
+                u = min(1.0, max(0.0, t / duration))
+                scene.surface_time = t
                 az = -140.0 + 70.0 * u
                 el = 20.0 + 10.0 * math.sin(math.pi * u)
                 rad = 5.4 - 0.8 * math.sin(math.pi * u)
-                return Camera.orbit((0.0, 0.0, 1.05), radius=rad, azimuth=az, elevation=el, fov=36.0)
+                cam = Camera.orbit((0.0, 0.0, 1.05), radius=rad, azimuth=az, elevation=el, fov=36.0)
+                return scene, cam
 
-            render_sequence(renderer, scene, (_camera_at(i) for i in range(total_frames)), frames_dir)
+            render_sequence(renderer, _frame_at, frames_dir, total_frames, fps=args.fps)
             mp4_path = out_dir / "pbr_studio_flight.mp4"
             encode_mp4(frames_dir, mp4_path, fps=args.fps, crf=17)
             print(f"Saved flight -> {mp4_path}")

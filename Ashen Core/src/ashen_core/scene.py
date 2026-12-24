@@ -1,3 +1,5 @@
+# Modified in 2026 by halthinks (ashen-engineX 0.2.0) from Ashen Core 0.1.0rc6:
+# added PBR clearcoat/emissive Material fields, Scene PBR/exposure/fill controls, and Scene.add_asset().
 """Scene data and coordinate conventions for Ashen Core."""
 from dataclasses import dataclass, field
 import math

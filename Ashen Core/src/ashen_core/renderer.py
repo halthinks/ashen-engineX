@@ -1,3 +1,5 @@
+# Modified in 2026 by halthinks (ashen-engineX 0.2.0) from Ashen Core 0.1.0rc6:
+# added headless Linux EGL/X11/OSMesa context selection, device_index, and PBR/clearcoat/emissive vertex & uniform bindings.
 """Offscreen OpenGL pipeline. All targets belong to one Renderer."""
 from contextlib import ExitStack
 from importlib.resources import files
@@ -46,7 +48,7 @@ def _create_context(require=330, backend=None, device_index=None):
         return _try("default")
 
     # On Linux, prefer headless EGL first (works on Colab NVIDIA GPUs and headless
-    # InstaBox/server machines without an X11 display), then X11/GLX if DISPLAY is
+    # cloud/workstation servers without an X11 display), then X11/GLX if DISPLAY is
     # present, and finally OSMesa software fallback.
     candidates = ["egl"]
     if os.environ.get("DISPLAY"):

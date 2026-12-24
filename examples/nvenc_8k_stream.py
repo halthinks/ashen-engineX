@@ -249,7 +249,6 @@ POST_FS = """
 #version 330 core
 in vec2 v_uv;
 uniform sampler2D u_scene;
-uniform float u_time;
 uniform float u_crt_t;
 out vec4 fragColor;
 
@@ -445,7 +444,6 @@ def main() -> None:
         ctx.disable(moderngl.DEPTH_TEST)
         tex_scene.use(0)
         prog_post["u_scene"].value = 0
-        prog_post["u_time"].value = float(t)
         prog_post["u_crt_t"].value = float(crt_t)
         vao_quad.render(moderngl.TRIANGLES)
         return fbo_out.read(components=3)

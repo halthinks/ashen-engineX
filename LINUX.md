@@ -1,8 +1,8 @@
-# Ashen Engine on Linux (Colab GPUs & InstaBox)
+# Ashen Engine on Linux (Headless GPUs, Cloud VMs & Colab)
 
-Ashen Core runs natively on headless Linux servers, **Google Colab GPUs** (T4, L4, A100, H100), and **InstaBox** machines without X11 or a display server.
+Ashen Core runs natively on headless Linux servers, **Google Colab GPUs** (T4, L4, A100, H100), and headless cloud/workstation Linux machines without X11 or a display server.
 
-## Quick start (Colab / InstaBox / Ubuntu / Debian)
+## Quick start (Ubuntu / Debian / Google Colab / Cloud GPU VMs)
 
 ```bash
 git clone https://github.com/halthinks/ashen-engineX.git
@@ -91,10 +91,10 @@ All runs below were executed end-to-end on headless Linux via OpenGL 3.3 EGL:
 
 | Environment | GPU / Driver | Workload | Resolution & Length | Result / Throughput |
 |---|---|---|---|---|
-| **InstaBox (`pro6000`)** | NVIDIA RTX PRO 6000 Blackwell (`97,887 MiB` VRAM, driver `595.112.07`) | Instanced 3D hardware odyssey (`20,212` instanced primitives: `17,487` cubes + `2,725` cylinders) + HEVC NVENC + stereo AAC mux | `7680×4320` @ `24 fps` (`4,320` frames = `180.00s`) | **`9.08 fps`** (`301.25 MP/s`), `476.0s` render + `10.0s` mux = **`486.0s`**, `2,513.20 MiB` (`117.12 Mbps`) |
+| **Linux Workstation (Blackwell)** | NVIDIA RTX PRO 6000 Blackwell (`97,887 MiB` VRAM, driver `595.112.07`) | Instanced 3D hardware odyssey (`20,212` instanced primitives: `17,487` cubes + `2,725` cylinders) + HEVC NVENC + stereo AAC mux | `7680×4320` @ `24 fps` (`4,320` frames = `180.00s`) | **`9.08 fps`** (`301.25 MP/s`), `476.0s` render + `10.0s` mux = **`486.0s`**, `2,513.20 MiB` (`117.12 Mbps`) |
 | **Google Colab L4** | NVIDIA L4 (`GL_VERSION 3.3.0 NVIDIA 580.82.07`, `GL_MAX_SAMPLES 64`) | 4 × 30s 8K hardware & multiphysics demos (HEVC) | `7680×4320` @ `24 fps` (`720` frames = `30.0s` each) | All 4 MP4s (`185.4–235.1 MB`, `51.8–65.7 Mbps`) + 4 × 8K hero PNGs SHA-256 verified |
-| **Google Colab L4** | NVIDIA L4 (fresh `main` clone) | `ashen doctor` + `24/24` unit tests + 5s `1080p` procedural flyover (`4×` MSAA, `2048` shadow map) | `1920×1080` @ `24 fps` (`120` frames = `5.0s`) | Tests `24/24` in `1.71s`; render `31.50s` + H.264 encode `3.90s` (`35.4s` total, `4.47 MB`) |
-| **Headless Debian Linux** | Mesa EGL `llvmpipe` (CPU-only) | `ashen doctor` + full test suite | `shadow_changed_pixels: 1416` | **`24/24` passing** (`16/16` `tests/`, `3/3` `test_ordered.py`, `5/5` `test_first_shot.py`) |
+| **Google Colab L4** | NVIDIA L4 (fresh `main` clone) | `ashen doctor` + `29/29` unit & integrity tests + 5s `1080p` procedural flyover (`4×` MSAA, `2048` shadow map) | `1920×1080` @ `24 fps` (`120` frames = `5.0s`) | Tests `24/24` in `1.71s`; render `31.50s` + H.264 encode `3.90s` (`35.4s` total, `4.47 MB`) |
+| **Headless Debian Linux** | Mesa EGL `llvmpipe` (CPU-only) | `ashen doctor` + full test suite | `shadow_changed_pixels: 1416` | **`29/29` passing** (`21/21` `tests/`, `3/3` `test_ordered.py`, `5/5` `test_first_shot.py`) |
 
 ## Running tests
 

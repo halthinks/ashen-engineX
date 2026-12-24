@@ -1,3 +1,5 @@
+# Modified in 2026 by halthinks (ashen-engineX 0.2.0) from Ashen Core 0.1.0rc6:
+# added Python 3.10 hashlib fallback and generalized positive even PNG frame dimension support.
 """Make a local WebM from completed pictures using the locked Pillow build.
 
 One opaque WebP key frame contains one raw VP8 picture. Store those pictures

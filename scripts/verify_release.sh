@@ -1,0 +1,78 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+CORE_DIR="${REPO_ROOT}/Ashen Core"
+OUT_DIR="${1:-${REPO_ROOT}/dist}"
+
+echo "==> [1/7] Checking clean-room IP & secret hygiene across tracked files..."
+if git -C "${REPO_ROOT}" grep -i -E 'textpcb|kicad|romy|instabox|pro6000|claudebox|/data/work|ghp_|github_pat_|sk-[a-zA-Z0-9]{20,}' -- ':!scripts/verify_release.sh'; then
+    echo "ERROR: Restricted identifier or secret token found in tracked files!" >&2
+    exit 1
+fi
+echo "    Clean-room hygiene check passed."
+
+echo "==> [2/7] Verifying SOURCE.sha256 manifest & first_shot.py integrity..."
+rm -rf "${CORE_DIR}/build" "${CORE_DIR}/src/ashen_core.egg-info"
+python3 "${CORE_DIR}/first_shot.py" --verify-only
+python3 "${CORE_DIR}/test_first_shot.py" -v
+
+echo "==> [3/7] Running ordered-pass test suite (test_ordered.py)..."
+PYTHONPATH="${CORE_DIR}/src" ASHEN_GL_BACKEND="${ASHEN_GL_BACKEND:-egl}" python3 "${CORE_DIR}/test_ordered.py" -v
+
+echo "==> [4/7] Running Ashen Core unit, EGL, MP4, PBR & 3D loader test suite..."
+PYTHONPATH="${CORE_DIR}/src" ASHEN_GL_BACKEND="${ASHEN_GL_BACKEND:-egl}" python3 -m unittest discover -s "${CORE_DIR}/tests" -v
+
+echo "==> [5/7] Running CLI --version & ashen doctor..."
+PYTHONPATH="${CORE_DIR}/src" python3 -m ashen_core --version
+PYTHONPATH="${CORE_DIR}/src" ASHEN_GL_BACKEND="${ASHEN_GL_BACKEND:-egl}" python3 -m ashen_core doctor
+
+echo "==> [6/7] Smoke-testing examples/pbr_studio_demo.py (--still & --flight) and examples/nvenc_8k_stream.py..."
+TMP_SMOKE="$(mktemp -d)"
+trap 'rm -rf "${TMP_SMOKE}" "${CORE_DIR}/build" "${CORE_DIR}/src/ashen_core.egg-info"' EXIT
+PYTHONPATH="${CORE_DIR}/src" ASHEN_GL_BACKEND="${ASHEN_GL_BACKEND:-egl}" \
+    python3 "${REPO_ROOT}/examples/pbr_studio_demo.py" \
+    --out "${TMP_SMOKE}/pbr" --still --flight --seconds 0.25 --fps 8 --width 320 --height 180 --samples 1 --shadow-size 256
+ASHEN_GL_BACKEND="${ASHEN_GL_BACKEND:-egl}" \
+    python3 "${REPO_ROOT}/examples/nvenc_8k_stream.py" \
+    --width 320 --height 180 --duration 0.5 --fps 8 --codec libx264 --keyframe "${TMP_SMOKE}/key.png"
+ASHEN_GL_BACKEND="${ASHEN_GL_BACKEND:-egl}" \
+    python3 "${REPO_ROOT}/examples/nvenc_8k_stream.py" \
+    --width 320 --height 180 --duration 0.5 --fps 8 --codec libx264 --out "${TMP_SMOKE}/stream.mp4"
+
+echo "==> [7/7] Building release artifacts (Ashen-Core-X-0.2.0.zip, wheel, sdist & SHA256SUMS.txt)..."
+rm -rf "${OUT_DIR}" "${CORE_DIR}/build" "${CORE_DIR}/src/ashen_core.egg-info"
+mkdir -p "${OUT_DIR}"
+
+python3 -c '
+from pathlib import Path
+import subprocess, sys, tempfile, zipfile
+
+core_dir = Path(sys.argv[1])
+zip_out = Path(sys.argv[2])
+manifest_names = [
+    line.split("  ", 1)[1]
+    for line in (core_dir / "SOURCE.sha256").read_text(encoding="ascii").splitlines()
+    if line.strip()
+]
+all_names = sorted(set(manifest_names) | {"SOURCE.sha256", "first_shot.py"})
+with zipfile.ZipFile(zip_out, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+    for rel in all_names:
+        info = zipfile.ZipInfo(f"Ashen Core/{rel}", date_time=(2026, 12, 24, 0, 0, 0))
+        info.compress_type = zipfile.ZIP_DEFLATED
+        info.external_attr = 0o644 << 16
+        zf.writestr(info, (core_dir / rel).read_bytes())
+
+with tempfile.TemporaryDirectory() as check_dir:
+    with zipfile.ZipFile(zip_out, "r") as zf:
+        zf.extractall(check_dir)
+    subprocess.run([sys.executable, str(Path(check_dir) / "Ashen Core" / "first_shot.py"), "--verify-only"], check=True)
+print(f"    Packaged & verified {len(all_names)} Core files -> {zip_out.name}")
+' "${CORE_DIR}" "${OUT_DIR}/Ashen-Core-X-0.2.0.zip"
+
+python3 -m pip wheel --no-deps --no-build-isolation -w "${OUT_DIR}" "${CORE_DIR}"
+(cd "${CORE_DIR}" && python3 -c "import setuptools.build_meta as bm; bm.build_sdist('${OUT_DIR}')")
+rm -rf "${CORE_DIR}/build" "${CORE_DIR}/src/ashen_core.egg-info"
+
+(cd "${OUT_DIR}" && sha256sum * > SHA256SUMS.txt && cat SHA256SUMS.txt)
+echo "==> Release verification & artifact build PASSED!"

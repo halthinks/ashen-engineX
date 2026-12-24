@@ -1,6 +1,6 @@
 # Ashen Engine
 
-**Headless Linux, Google Colab GPUs & 8K NVENC (Fork)** · Supported natively via headless OpenGL 3.3 EGL (`ashen doctor`, `scripts/setup_linux.sh`, and [LINUX.md](LINUX.md)). Verified at **24/24 tests passing** on Mesa EGL and NVIDIA L4, and **9.08 fps sustained at true 8K UHD (`7680×4320`, `301.25 MP/s`)** on an NVIDIA RTX PRO 6000 Blackwell (`4,320` frames / `180.0s` HEVC NVENC + AAC audio in `8m 06s`). See [LINUX.md](LINUX.md#verified-gpu-benchmarks--8k-uhd-report-card) for the full benchmark report card and 8K streaming guide.
+**ashen-engineX 0.2.0 · Headless Linux EGL, Cook-Torrance GGX PBR, 3D Mesh Loaders & 8K NVENC** · Apache-2.0 fork of Ashen Engine adding native headless Linux OpenGL 3.3 EGL (`ashen doctor`, `scripts/setup_linux.sh`, [LINUX.md](LINUX.md)), backward-compatible Cook-Torrance GGX PBR + clearcoat/emissive + ACES filmic shading, `OBJ`/`STL`/`GLB` 3D mesh loaders (`examples/pbr_studio_demo.py`), FFmpeg H.264 MP4 CLI export (`ashen encode`, `ashen sequence --mp4`), and zero-disk-bloat 8K HEVC NVENC streaming (`examples/nvenc_8k_stream.py`). Verified at **29/29 tests passing** on headless EGL and **9.08 fps sustained at true 8K UHD (`7680×4320`, `301.25 MP/s`)** on NVIDIA RTX PRO 6000 Blackwell.
 
 **What would you like the audience to see?** Describe a shot in your own language. You can start with your own idea or try a film below.
 

@@ -1,3 +1,5 @@
+# Modified in 2026 by halthinks (ashen-engineX 0.2.0) from Ashen Core 0.1.0rc6:
+# added encode_mp4() FFmpeg H.264 MP4 sequence encoder.
 from pathlib import Path
 import math
 import os

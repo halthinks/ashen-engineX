@@ -1,4 +1,4 @@
-# Ashen Core · 0.1.0rc6
+# Ashen Core · 0.2.0 (ashen-engineX fork of 0.1.0rc6)
 
 Copyright 2026 Nick
 
@@ -7,6 +7,17 @@ Ashen Engine was created and directed by Nick, with AI-assisted development.
 ## Apache License, Version 2.0
 
 The Apache License, Version 2.0 applies to Nick’s eligible original contributions to the engine, ordered passes, shaders, launcher, scripts, tests, build and source configuration, the four examples (Meridian House, Colonnade, Courtyard and Mobile), editable scene and shot templates, and original guide and notice prose in both locations. See the [complete licence](LICENSE.txt), [official text](https://www.apache.org/licenses/LICENSE-2.0.txt) and the NOTICE file. Supplied as is, without warranties or conditions except as the licence or law requires. No trade mark grant beyond the licence. This edition revises setup, viewing, guidance, notices and verification references. Viewing copies use the existing, separately installed Pillow dependency. No codec binary is included. The rendering logic is unchanged.
+
+## Fork modifications (ashen-engineX · 0.2.0)
+
+Modified in 2026 by `halthinks` ([halthinks/ashen-engineX](https://github.com/halthinks/ashen-engineX)) from Ashen Core `0.1.0rc6` under the Apache License, Version 2.0:
+
+- Headless Linux OpenGL 3.3 context auto-selection (`egl`, `x11`, `osmesa`) and GPU `device_index` routing in `renderer.py` and `cli.py`, plus Python 3.10+ portability across `pyproject.toml`, `first_shot.py`, `safe_setup.py`, and `watch.py`.
+- FFmpeg H.264 MP4 video encoding (`encode_mp4`, `ashen encode`, `ashen sequence --mp4`) in `output.py` and `cli.py`.
+- Optional Cook-Torrance GGX physically based shading (`Scene(pbr=True)`), clearcoat and emissive material channels, studio softbox IBL, opposing fill light, and ACES filmic tone mapping in `scene.py`, `renderer.py`, `shaders/surface.vert`, and `shaders/surface.frag`.
+- Native Wavefront OBJ, binary/ASCII STL, and binary glTF 2.0 (`.glb`) 3D asset loaders in `loaders.py` (`load_obj`, `load_stl`, `load_glb`, and `Scene.add_asset`).
+
+All fifteen CC BY 4.0 teaching illustrations by Nick (`pictures/*.jpg` and `src/ashen_core/docs/pictures/*.jpg`) remain unmodified.
 
 ## Creative Commons Attribution 4.0 International
 

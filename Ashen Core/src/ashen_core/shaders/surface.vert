@@ -1,4 +1,5 @@
 #version 330
+// Modified in 2026 by halthinks (ashen-engineX 0.2.0) from Ashen Core 0.1.0rc6: added clearcoat and linear emissive_rgb vertex attributes for Cook-Torrance GGX PBR.
 in vec3 point;
 in vec3 normal;
 in vec3 pigment;
