@@ -1,7 +1,6 @@
 # Modified in 2026 by halthinks (ashen-engineX 0.2.0) from Ashen Core 0.1.0rc6:
 # added 64-bit Linux (x86_64/arm64) CPython 3.10+ preflight and Python 3.10 sha256 fallback.
 """Shared RC6 setup checks (Windows locked + Linux portable)."""
-import ensurepip
 import hashlib
 from importlib import metadata
 import json
@@ -70,6 +69,7 @@ def preflight():
         return {"python": platform.python_version(), "platform": sys.platform}, None
     require(compatible() and sys.prefix == sys.base_prefix and sys.flags.isolated and sys.dont_write_bytecode,
             "Use trusted Windows x64 base CPython 3.14.10 or later in 3.14 with -I -B.")
+    import ensurepip
     import venv  # noqa: F401
     version = ensurepip.version()
     wheel = Path(ensurepip.__file__).parent / "_bundled" / f"pip-{version}-py3-none-any.whl"

@@ -1,5 +1,5 @@
 # Modified in 2026 by halthinks (ashen-engineX 0.2.0) from Ashen Core 0.1.0rc6:
-# added --version, --backend, --device-index, NVIDIA EGL diagnostic hints, sequence --subframes/--mp4/--crf, and encode subcommand.
+# added --version, --backend, --device-index, NVIDIA EGL hints, sequence --subframes/--mp4/--codec/--crf, and encode subcommand.
 """Console entry point for the installed renderer."""
 import argparse
 import json
@@ -17,6 +17,12 @@ from .examples import SCENES
 
 _SOFTWARE_RENDERERS = ("llvmpipe", "softpipe", "swrast", "lavapipe", "swiftshader")
 _NVIDIA_EGL_VENDOR_JSON = "/usr/share/glvnd/egl_vendor.d/10_nvidia.json"
+_CLI_CODECS = ("h264", "h264_nvenc", "hevc", "hevc_nvenc", "prores")
+_CLI_PRESETS = (
+    "ultrafast", "superfast", "veryfast", "faster", "fast",
+    "medium", "slow", "slower", "veryslow", "placebo",
+    "p1", "p2", "p3", "p4", "p5", "p6", "p7",
+)
 
 
 def _nvidia_egl_hint(device: dict, backend: str, *, platform: str | None = None) -> str | None:
@@ -72,17 +78,19 @@ def main(argv=None):
             cmd.add_argument("--start", type=int, default=0)
             cmd.add_argument("--subframes", type=int, default=1, help="temporal motion-blur subframes per frame (1..128)")
             cmd.add_argument("--shutter", type=float, default=0.5, help="shutter fraction in (0, 1] when --subframes > 1")
-            cmd.add_argument("--mp4", type=Path, default=None, help="optional H.264 MP4 output path via ffmpeg")
-            cmd.add_argument("--crf", type=int, default=17, help="ffmpeg x264 CRF quality (lower is sharper)")
+            cmd.add_argument("--mp4", type=Path, default=None, help="optional video output path (.mp4 for H.264/HEVC or .mov for ProRes 422)")
+            cmd.add_argument("--codec", default="h264", choices=_CLI_CODECS, help="video codec for --mp4 (h264, h264_nvenc, hevc, hevc_nvenc, prores)")
+            cmd.add_argument("--crf", type=int, default=17, help="ffmpeg CRF/CQ quality (lower is sharper)")
 
-    enc_cmd = sub.add_parser("encode", help="encode an existing frame_%06d.png folder to H.264 MP4 via ffmpeg")
+    enc_cmd = sub.add_parser("encode", help="encode an existing frame_%06d.png folder to BT.709 H.264/HEVC (.mp4) or 10-bit ProRes 422 (.mov)")
     enc_cmd.add_argument("--input", type=Path, required=True, help="directory containing frame_XXXXXX.png")
-    enc_cmd.add_argument("--output", type=Path, required=True, help="destination .mp4 file")
+    enc_cmd.add_argument("--output", type=Path, required=True, help="destination .mp4 (H.264/HEVC) or .mov (ProRes 422) file")
+    enc_cmd.add_argument("--codec", default="h264", choices=_CLI_CODECS, help="video codec (h264, h264_nvenc, hevc, hevc_nvenc, prores)")
     enc_cmd.add_argument("--fps", type=float, default=24)
     enc_cmd.add_argument("--start", type=int, default=0)
     enc_cmd.add_argument("--frames", type=int, default=None)
     enc_cmd.add_argument("--crf", type=int, default=17)
-    enc_cmd.add_argument("--preset", default="medium", choices=("ultrafast", "superfast", "veryfast", "faster", "fast", "medium", "slow", "slower", "veryslow", "placebo"))
+    enc_cmd.add_argument("--preset", default="medium", choices=_CLI_PRESETS)
     enc_cmd.add_argument("--overwrite", action="store_true")
 
     args = parser.parse_args(argv)
@@ -94,6 +102,7 @@ def main(argv=None):
                 fps=args.fps,
                 start=args.start,
                 count=args.frames,
+                codec=args.codec,
                 crf=args.crf,
                 preset=args.preset,
                 overwrite=args.overwrite,
@@ -140,7 +149,10 @@ def main(argv=None):
             if not (1 <= args.subframes <= 128) or not math.isfinite(args.shutter) or not (0.0 < args.shutter <= 1.0):
                 raise ValueError("sequence requires --subframes in 1..128 and --shutter in (0, 1]")
             if args.mp4 is not None:
-                if args.width <= 0 or args.height <= 0 or (args.width % 2) != 0 or (args.height % 2) != 0:
+                if args.codec == "prores":
+                    if args.width <= 0 or args.height <= 0 or (args.width % 2) != 0:
+                        raise ValueError("sequence --codec prores requires positive even --width and positive --height")
+                elif args.width <= 0 or args.height <= 0 or (args.width % 2) != 0 or (args.height % 2) != 0:
                     raise ValueError("sequence --mp4 requires positive even --width and --height")
                 if not (0 <= args.crf <= 51):
                     raise ValueError("--crf must be between 0 and 51")
@@ -161,7 +173,15 @@ def main(argv=None):
                     shutter=args.shutter,
                 )
                 if args.mp4 is not None:
-                    encode_mp4(args.output, args.mp4, fps=args.fps, start=args.start, count=args.frames, crf=args.crf)
+                    encode_mp4(
+                        args.output,
+                        args.mp4,
+                        fps=args.fps,
+                        start=args.start,
+                        count=args.frames,
+                        codec=args.codec,
+                        crf=args.crf,
+                    )
         return 0
     except (OSError, ValueError, RuntimeError, moderngl.Error) as exc:
         print(f"ashen {args.command}: {exc}", file=sys.stderr)

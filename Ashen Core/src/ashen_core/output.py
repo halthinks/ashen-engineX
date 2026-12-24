@@ -1,5 +1,5 @@
 # Modified in 2026 by halthinks (ashen-engineX 0.2.0) from Ashen Core 0.1.0rc6:
-# added BT.709/FFmpeg-8 encode_mp4() H.264 encoder, linear-light temporal motion-blur subframes, and strict parameter validation.
+# added BT.709/FFmpeg-8 encode_mp4() H.264/HEVC/ProRes-422 encoder, linear-light temporal motion-blur subframes, and strict validation.
 from pathlib import Path
 import math
 import os
@@ -10,16 +10,42 @@ import tempfile
 import numpy as np
 from PIL import Image
 
-BT709_VF = (
+BT709_BASE_VF = (
     "scale=in_range=pc:out_color_matrix=bt709:out_range=tv:flags=accurate_rnd+full_chroma_int,"
-    "setparams=range=tv:colorspace=bt709:color_primaries=bt709:color_trc=bt709,"
-    "format=yuv420p"
+    "setparams=range=tv:colorspace=bt709:color_primaries=bt709:color_trc=bt709"
 )
+BT709_VF = f"{BT709_BASE_VF},format=yuv420p"
+BT709_PRORES_VF = f"{BT709_BASE_VF},format=yuv422p10le"
 
 _VALID_X264_PRESETS = frozenset({
     "ultrafast", "superfast", "veryfast", "faster", "fast",
     "medium", "slow", "slower", "veryslow", "placebo",
 })
+_VALID_NVENC_PRESETS = frozenset({"p1", "p2", "p3", "p4", "p5", "p6", "p7"})
+_X264_TO_NVENC_PRESET = {
+    "ultrafast": "p1",
+    "superfast": "p1",
+    "veryfast": "p2",
+    "faster": "p2",
+    "fast": "p3",
+    "medium": "p4",
+    "slow": "p5",
+    "slower": "p6",
+    "veryslow": "p7",
+    "placebo": "p7",
+}
+_CODEC_ALIASES = {
+    "h264": "h264",
+    "libx264": "h264",
+    "h264_nvenc": "h264_nvenc",
+    "hevc": "hevc",
+    "h265": "hevc",
+    "libx265": "hevc",
+    "hevc_nvenc": "hevc_nvenc",
+    "prores": "prores",
+    "prores_ks": "prores",
+    "prores422": "prores",
+}
 
 
 def _is_strict_int(value) -> bool:
@@ -88,18 +114,49 @@ def render_sequence(renderer, frame_scene, directory, count, fps=24, start=0, *,
     return paths
 
 
-def encode_mp4(directory, output_path, fps=24, start=0, count=None, *, crf=17, preset="medium", ffmpeg_bin=None, overwrite=False):
-    """Encode a rendered frame_%06d.png sequence into a BT.709-tagged H.264 MP4 via ffmpeg."""
+def encode_mp4(
+    directory,
+    output_path,
+    fps=24,
+    start=0,
+    count=None,
+    *,
+    codec="h264",
+    crf=17,
+    preset="medium",
+    ffmpeg_bin=None,
+    overwrite=False,
+):
+    """Encode a rendered frame_%06d.png sequence into a BT.709-tagged H.264/HEVC (.mp4) or 10-bit ProRes 422 (.mov) video via ffmpeg."""
     if not _is_strict_real(fps) or fps <= 0:
         raise ValueError("fps must be finite and positive")
     if not _is_strict_int(start) or start < 0:
         raise ValueError("start must be a non-negative integer")
     if count is not None and (not _is_strict_int(count) or count < 1):
         raise ValueError("count must be a positive integer")
+    if not isinstance(codec, str) or codec.strip().lower() not in _CODEC_ALIASES:
+        raise ValueError(f"codec must be one of {sorted(_CODEC_ALIASES)}")
+    canonical_codec = _CODEC_ALIASES[codec.strip().lower()]
     if not _is_strict_int(crf) or not (0 <= crf <= 51):
         raise ValueError("crf must be an integer between 0 and 51")
-    if preset not in _VALID_X264_PRESETS:
-        raise ValueError(f"preset must be one of {sorted(_VALID_X264_PRESETS)}")
+    if canonical_codec in ("h264", "hevc"):
+        if preset not in _VALID_X264_PRESETS:
+            raise ValueError(f"preset for {canonical_codec} must be one of {sorted(_VALID_X264_PRESETS)}")
+        resolved_preset = str(preset)
+    elif canonical_codec in ("h264_nvenc", "hevc_nvenc"):
+        if preset in _VALID_NVENC_PRESETS:
+            resolved_preset = str(preset)
+        elif preset in _X264_TO_NVENC_PRESET:
+            resolved_preset = _X264_TO_NVENC_PRESET[preset]
+        else:
+            raise ValueError(
+                f"preset for {canonical_codec} must be one of {sorted(_VALID_NVENC_PRESETS | _VALID_X264_PRESETS)}"
+            )
+    else:
+        if preset not in (_VALID_X264_PRESETS | _VALID_NVENC_PRESETS):
+            raise ValueError(f"preset must be one of {sorted(_VALID_X264_PRESETS)}")
+        resolved_preset = str(preset)
+
     folder_abs = Path(directory).resolve()
     if not folder_abs.is_dir():
         raise FileNotFoundError(f"frame directory does not exist: {folder_abs}")
@@ -108,14 +165,20 @@ def encode_mp4(directory, output_path, fps=24, start=0, count=None, *, crf=17, p
         raise FileNotFoundError(f"starting frame does not exist: {first_frame}")
     with Image.open(first_frame) as im:
         w, h = im.size
-        if w <= 0 or h <= 0 or (w % 2) != 0 or (h % 2) != 0:
-            raise ValueError(f"frame dimensions must be positive and even for yuv420p (got {w}x{h})")
+        if canonical_codec == "prores":
+            if w <= 0 or h <= 0 or (w % 2) != 0:
+                raise ValueError(f"frame width must be positive and even for ProRes 422 yuv422p10le (got {w}x{h})")
+        else:
+            if w <= 0 or h <= 0 or (w % 2) != 0 or (h % 2) != 0:
+                raise ValueError(f"frame dimensions must be positive and even for yuv420p (got {w}x{h})")
+
     dest = Path(output_path)
     dest_abs = dest.resolve()
-    if dest_abs.suffix.lower() != ".mp4":
-        raise ValueError("output_path must have a .mp4 suffix")
+    expected_suffix = ".mov" if canonical_codec == "prores" else ".mp4"
+    if dest_abs.suffix.lower() != expected_suffix:
+        raise ValueError(f"output_path must have a {expected_suffix} suffix for codec={canonical_codec!r}")
     if dest_abs.exists() and not overwrite:
-        raise FileExistsError(f"output MP4 already exists: {dest}")
+        raise FileExistsError(f"output video already exists: {dest}")
 
     raw_exe = ffmpeg_bin or os.environ.get("ASHEN_FFMPEG") or "ffmpeg"
     p_exe = Path(raw_exe)
@@ -141,20 +204,76 @@ def encode_mp4(directory, output_path, fps=24, start=0, count=None, *, crf=17, p
     ]
     if count is not None:
         cmd.extend(["-frames:v", str(count)])
-    cmd.extend([
-        "-an",
-        "-vf", BT709_VF,
-        "-c:v", "libx264",
-        "-profile:v", "high",
-        "-preset", str(preset),
-        "-crf", str(crf),
+
+    color_tags = [
         "-colorspace", "bt709",
         "-color_primaries", "bt709",
         "-color_trc", "bt709",
         "-color_range", "tv",
-        "-movflags", "+faststart",
-        str(dest_abs),
-    ])
+    ]
+    if canonical_codec == "prores":
+        cmd.extend([
+            "-an",
+            "-vf", BT709_PRORES_VF,
+            "-c:v", "prores_ks",
+            "-profile:v", "2",
+            "-vendor", "apl0",
+            *color_tags,
+            "-f", "mov",
+            str(dest_abs),
+        ])
+    elif canonical_codec == "hevc":
+        cmd.extend([
+            "-an",
+            "-vf", BT709_VF,
+            "-c:v", "libx265",
+            "-preset", resolved_preset,
+            "-crf", str(crf),
+            "-x265-params", "log-level=error:colorprim=bt709:transfer=bt709:colormatrix=bt709:range=limited",
+            "-tag:v", "hvc1",
+            *color_tags,
+            "-movflags", "+faststart",
+            str(dest_abs),
+        ])
+    elif canonical_codec == "hevc_nvenc":
+        cmd.extend([
+            "-an",
+            "-vf", BT709_VF,
+            "-c:v", "hevc_nvenc",
+            "-preset", resolved_preset,
+            "-rc", "vbr",
+            "-cq", str(crf),
+            "-tag:v", "hvc1",
+            *color_tags,
+            "-movflags", "+faststart",
+            str(dest_abs),
+        ])
+    elif canonical_codec == "h264_nvenc":
+        cmd.extend([
+            "-an",
+            "-vf", BT709_VF,
+            "-c:v", "h264_nvenc",
+            "-profile:v", "high",
+            "-preset", resolved_preset,
+            "-rc", "vbr",
+            "-cq", str(crf),
+            *color_tags,
+            "-movflags", "+faststart",
+            str(dest_abs),
+        ])
+    else:
+        cmd.extend([
+            "-an",
+            "-vf", BT709_VF,
+            "-c:v", "libx264",
+            "-profile:v", "high",
+            "-preset", resolved_preset,
+            "-crf", str(crf),
+            *color_tags,
+            "-movflags", "+faststart",
+            str(dest_abs),
+        ])
+
     proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     if proc.returncode != 0:
         raise RuntimeError(f"ffmpeg failed (exit {proc.returncode}): {proc.stderr.strip()}")
