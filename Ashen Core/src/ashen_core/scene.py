@@ -7,6 +7,7 @@ import math
 import numpy as np
 
 MAX_TEXTURE_DIMENSION = 4096
+_VALID_ALPHA_MODES = frozenset({"OPAQUE", "MASK", "BLEND"})
 
 
 def vector(value, name):
@@ -127,17 +128,35 @@ class Material:
     normal_texture: TextureMap | None = None
     emissive_texture: TextureMap | None = None
     normal_scale: float = 1.0
+    occlusion_texture: TextureMap | None = None
+    occlusion_strength: float = 1.0
+    alpha: float = 1.0
+    alpha_mode: str = "OPAQUE"
+    alpha_cutoff: float = 0.5
 
     def __post_init__(self):
         _validate_hex_rgb(self.color, "color")
         _validate_hex_rgb(self.emissive, "emissive")
-        if not all(0 <= x <= 1 for x in (self.roughness, self.metallic, self.grain, self.reflection, self.clearcoat)):
-            raise ValueError("roughness, metallic, grain, reflection and clearcoat must lie between 0 and 1")
+        for val, label in (
+            (self.roughness, "roughness"),
+            (self.metallic, "metallic"),
+            (self.grain, "grain"),
+            (self.reflection, "reflection"),
+            (self.clearcoat, "clearcoat"),
+            (self.occlusion_strength, "occlusion_strength"),
+            (self.alpha, "alpha"),
+            (self.alpha_cutoff, "alpha_cutoff"),
+        ):
+            if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val) or not (0.0 <= float(val) <= 1.0):
+                raise ValueError(f"{label} must lie between 0 and 1")
         if isinstance(self.emissive_strength, bool) or not isinstance(self.emissive_strength, (int, float)) or not math.isfinite(self.emissive_strength) or self.emissive_strength < 0:
             raise ValueError("emissive_strength must be finite and nonnegative")
         if isinstance(self.normal_scale, bool) or not isinstance(self.normal_scale, (int, float)) or not math.isfinite(self.normal_scale) or self.normal_scale < 0:
             raise ValueError("normal_scale must be finite and nonnegative")
-        for attr in ("base_texture", "metallic_roughness_texture", "normal_texture", "emissive_texture"):
+        if not isinstance(self.alpha_mode, str) or self.alpha_mode.strip().upper() not in _VALID_ALPHA_MODES:
+            raise ValueError(f"alpha_mode must be one of {sorted(_VALID_ALPHA_MODES)}")
+        object.__setattr__(self, "alpha_mode", self.alpha_mode.strip().upper())
+        for attr in ("base_texture", "metallic_roughness_texture", "normal_texture", "emissive_texture", "occlusion_texture"):
             object.__setattr__(self, attr, _coerce_texture(getattr(self, attr), attr))
 
     def linear_rgb(self):

@@ -96,7 +96,20 @@ All runs below were executed end-to-end on headless Linux via OpenGL 3.3 EGL:
 | **Linux Workstation (Blackwell)** | NVIDIA RTX PRO 6000 Blackwell (`97,887 MiB` VRAM, driver `595.112.07`) | Instanced 3D hardware odyssey (`20,212` instanced primitives: `17,487` cubes + `2,725` cylinders) + HEVC NVENC + stereo AAC mux | `7680×4320` @ `24 fps` (`4,320` frames = `180.00s`) | **`9.08 fps`** (`301.25 MP/s`), `476.0s` render + `10.0s` mux = **`486.0s`**, `2,513.20 MiB` (`117.12 Mbps`) |
 | **Google Colab L4** | NVIDIA L4 (`GL_VERSION 3.3.0 NVIDIA 580.82.07`, `GL_MAX_SAMPLES 64`) | 4 × 30s 8K hardware & multiphysics demos (HEVC) | `7680×4320` @ `24 fps` (`720` frames = `30.0s` each) | All 4 MP4s (`185.4–235.1 MB`, `51.8–65.7 Mbps`) + 4 × 8K hero PNGs SHA-256 verified |
 | **Google Colab L4** | NVIDIA L4 (fresh `main` clone) | `ashen doctor` + `24/24` unit & integrity tests (pre-PBR baseline) + 5s `1080p` procedural flyover (`4×` MSAA, `2048` shadow map) | `1920×1080` @ `24 fps` (`120` frames = `5.0s`) | Tests `24/24` in `1.71s`; render `31.50s` + H.264 encode `3.90s` (`35.4s` total, `4.47 MB`) |
-| **Headless Debian Linux** | Mesa EGL `llvmpipe` (CPU-only) | `ashen doctor` + full test suite | `shadow_changed_pixels: 1416` | **`49/49` passing** (`40/40` `tests/`, `3/3` `test_ordered.py`, `6/6` `test_first_shot.py`) |
+| **Google Colab L4 (`benchmark_gpu_nvenc.py`)** | NVIDIA L4 (`23,034 MiB`, driver `580.82.07`, EGL) | Zero-PNG `render_video()` textured glTF 2.0 PBR studio (`occlusionTexture` + `MASK` cutout shadow + `BLEND` glass + mirror pass) | `1920×1080` (`72` frames) | **`43.66 fps`** (`90.54 MP/s`) `h264_nvenc` · **`37.53 fps`** (`77.81 MP/s`) `hevc_nvenc` (`hvc1`) · **`24.48 fps`** (`72.98 Mbps`) 10-bit `prores` (`.mov`) |
+| **Google Colab L4 (`benchmark_gpu_nvenc.py`)** | NVIDIA L4 (`23,034 MiB`, driver `580.82.07`, EGL) | Zero-PNG `render_video()` textured glTF 2.0 PBR studio & `nvenc_8k_stream.py` instanced HDR corridor | `3840×2160` 4K UHD (`72` frames) | **`17.09 fps`** (`141.76 MP/s`) PBR `h264_nvenc` · **`16.82 fps`** PBR `hevc_nvenc` · **`6.82 fps`** (`203.81 Mbps`) 10-bit `prores` · **`24.86 fps`** (`206.20 MP/s`) HDR corridor `hevc_nvenc` |
+| **Google Colab L4 (`benchmark_gpu_nvenc.py`)** | NVIDIA L4 (`23,034 MiB`, driver `580.82.07`, EGL) | Zero-PNG `render_video()` textured glTF 2.0 PBR studio & `nvenc_8k_stream.py` instanced HDR corridor | `7680×4320` 8K UHD (`48` frames) | **`4.12 fps`** (`136.56 MP/s`, `56.45 Mbps`) HDR corridor `hevc_nvenc` (`hvc1`) · **`2.87 fps`** (`95.30 MP/s`, `18.16 Mbps`) full shadow+mirror PBR `hevc_nvenc` (`hvc1`) |
+| **Headless Linux (NVIDIA L4 & Mesa)** | NVIDIA L4 EGL & Mesa EGL `llvmpipe` | `scripts/verify_release.sh` + full test suite | `shadow_changed_pixels: 1413–1416` | **`50/50` passing** (`41/41` `tests/`, `3/3` `test_ordered.py`, `6/6` `test_first_shot.py`) |
+
+Reproduce the multi-resolution zero-PNG GPU benchmark or stream a textured `.glb` directly to 10-bit Apple ProRes 422 (`.mov`):
+
+```bash
+# Textured GLB (PBR + normal + occlusionTexture + MASK + BLEND) -> 10-bit ProRes 422 (.mov)
+ASHEN_GL_BACKEND=egl python3 examples/glb_prores_studio.py --out ./studio_prores --subframes 4 --roll 8 --still
+
+# Full 1080p / 4K UHD / 8K UHD zero-PNG NVENC & ProRes 422 benchmark report
+ASHEN_GL_BACKEND=egl python3 examples/benchmark_gpu_nvenc.py --frames 72 --frames-8k 48 --json ./gpu_benchmark.json
+```
 
 ## Running tests
 
