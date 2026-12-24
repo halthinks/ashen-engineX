@@ -1,0 +1,270 @@
+"""Adversarial regression tests for 3D parsers, renderer/shaders, output/CLI, and setup checks."""
+import importlib.util
+import json
+from pathlib import Path
+import struct
+import tempfile
+import unittest
+from unittest.mock import patch
+
+import numpy as np
+
+from ashen_core import (
+    Camera,
+    Material,
+    Mesh,
+    Renderer,
+    Scene,
+    Sun,
+    box,
+    cylinder,
+    encode_mp4,
+    lathe,
+    load_glb,
+    load_obj,
+    load_stl,
+    render_sequence,
+    ring,
+    save_png,
+    triangles,
+)
+from ashen_core.loaders import _mesh_from_indexed, _node_matrix
+from ashen_core.renderer import _create_context, _geometry, _parse_device_index, _sun_matrix
+
+
+def _pack_glb(gltf_obj, bin_blob: bytes = b"") -> bytes:
+    jb = json.dumps(gltf_obj).encode("utf-8")
+    jb += b" " * ((4 - len(jb) % 4) % 4)
+    bb = bin_blob + (b"\x00" * ((4 - len(bin_blob) % 4) % 4))
+    chunks = struct.pack("<II", len(jb), 0x4E4F534A) + jb
+    if bin_blob:
+        chunks += struct.pack("<II", len(bb), 0x004E4942) + bb
+    return struct.pack("<4sII", b"glTF", 2, 12 + len(chunks)) + chunks
+
+
+class ParserHardeningTests(unittest.TestCase):
+    def test_glb_rejects_cycles_and_excess_depth(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cyc = Path(tmp) / "cycle.glb"
+            cyc.write_bytes(_pack_glb({
+                "asset": {"version": "2.0"},
+                "scene": 0, "scenes": [{"nodes": [0]}],
+                "nodes": [{"children": [1]}, {"children": [0]}],
+            }))
+            with self.assertRaises(ValueError):
+                load_glb(cyc)
+
+            deep = Path(tmp) / "deep.glb"
+            nodes = [{"children": [i + 1]} for i in range(80)] + [{}]
+            deep.write_bytes(_pack_glb({
+                "asset": {"version": "2.0"},
+                "scene": 0, "scenes": [{"nodes": [0]}],
+                "nodes": nodes,
+            }))
+            with self.assertRaises(ValueError):
+                load_glb(deep)
+
+    def test_glb_rejects_negative_indices_bad_bounds_and_float_indices(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            neg_scene = Path(tmp) / "neg_scene.glb"
+            neg_scene.write_bytes(_pack_glb({
+                "asset": {"version": "2.0"},
+                "scene": -1, "scenes": [{"nodes": [0]}], "nodes": [{}],
+            }))
+            with self.assertRaises(ValueError):
+                load_glb(neg_scene)
+
+            pos = np.array([[0, 0, 0], [1, 0, 0], [0, 1, 0]], dtype=np.float32).tobytes()
+            neg_mat = Path(tmp) / "neg_mat.glb"
+            neg_mat.write_bytes(_pack_glb({
+                "asset": {"version": "2.0"},
+                "scene": 0, "scenes": [{"nodes": [0]}], "nodes": [{"mesh": 0}],
+                "materials": [{"pbrMetallicRoughness": {"baseColorFactor": [1, 0, 0, 1]}}],
+                "meshes": [{"primitives": [{"attributes": {"POSITION": 0}, "material": -1}]}],
+                "bufferViews": [{"buffer": 0, "byteOffset": 0, "byteLength": len(pos)}],
+                "accessors": [{"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3"}],
+            }, pos))
+            with self.assertRaises(ValueError):
+                load_glb(neg_mat)
+
+            oob = Path(tmp) / "oob.glb"
+            oob.write_bytes(_pack_glb({
+                "asset": {"version": "2.0"},
+                "scene": 0, "scenes": [{"nodes": [0]}], "nodes": [{"mesh": 0}],
+                "meshes": [{"primitives": [{"attributes": {"POSITION": 0}}]}],
+                "bufferViews": [{"buffer": 0, "byteOffset": 0, "byteLength": 12, "byteStride": 4}],
+                "accessors": [{"bufferView": 0, "componentType": 5126, "count": 9_000_000, "type": "VEC3"}],
+            }, b"\x00" * 12))
+            with self.assertRaises(ValueError):
+                load_glb(oob)
+
+            fidx_bytes = np.array([0.0, 1.0, 2.0], dtype=np.float32).tobytes()
+            fidx = Path(tmp) / "float_idx.glb"
+            fidx.write_bytes(_pack_glb({
+                "asset": {"version": "2.0"},
+                "scene": 0, "scenes": [{"nodes": [0]}], "nodes": [{"mesh": 0}],
+                "meshes": [{"primitives": [{"attributes": {"POSITION": 0}, "indices": 1}]}],
+                "bufferViews": [
+                    {"buffer": 0, "byteOffset": 0, "byteLength": len(pos)},
+                    {"buffer": 0, "byteOffset": len(pos), "byteLength": len(fidx_bytes)},
+                ],
+                "accessors": [
+                    {"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3"},
+                    {"bufferView": 1, "componentType": 5126, "count": 3, "type": "SCALAR"},
+                ],
+            }, pos + fidx_bytes))
+            with self.assertRaises(ValueError):
+                load_glb(fidx)
+
+    def test_glb_rejects_truncated_duplicate_and_singular_normals(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            trunc = Path(tmp) / "trunc.glb"
+            trunc.write_bytes(struct.pack("<4sII", b"glTF", 2, 24) + struct.pack("<II", 64, 0x4E4F534A) + b"{}  ")
+            with self.assertRaises(ValueError):
+                load_glb(trunc)
+
+            j1 = b"{}  "
+            dup = Path(tmp) / "dup.glb"
+            dup.write_bytes(
+                struct.pack("<4sII", b"glTF", 2, 12 + 2 * (8 + len(j1)))
+                + struct.pack("<II", len(j1), 0x4E4F534A) + j1
+                + struct.pack("<II", len(j1), 0x4E4F534A) + j1
+            )
+            with self.assertRaises(ValueError):
+                load_glb(dup)
+
+            pos = np.array([[0, 0, 0], [1, 0, 0], [0, 1, 0]], dtype=np.float32).tobytes()
+            nrm = np.array([[0, 0, 1], [0, 0, 1], [0, 0, 1]], dtype=np.float32).tobytes()
+            sing = Path(tmp) / "sing.glb"
+            sing.write_bytes(_pack_glb({
+                "asset": {"version": "2.0"},
+                "scene": 0, "scenes": [{"nodes": [0]}],
+                "nodes": [{"mesh": 0, "scale": [0.0, 1.0, 1.0]}],
+                "meshes": [{"primitives": [{"attributes": {"POSITION": 0, "NORMAL": 1}}]}],
+                "bufferViews": [
+                    {"buffer": 0, "byteOffset": 0, "byteLength": len(pos)},
+                    {"buffer": 0, "byteOffset": len(pos), "byteLength": len(nrm)},
+                ],
+                "accessors": [
+                    {"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3"},
+                    {"bufferView": 1, "componentType": 5126, "count": 3, "type": "VEC3"},
+                ],
+            }, pos + nrm))
+            with self.assertRaises(ValueError):
+                load_glb(sing)
+
+    def test_node_matrix_and_obj_stl_guards(self):
+        with self.assertRaises(ValueError):
+            _node_matrix({"rotation": [0.0, 0.0, 0.0, 0.0]})
+        with self.assertRaises(ValueError):
+            _node_matrix({"translation": [float("nan"), 0.0, 0.0]})
+        with self.assertRaises(ValueError):
+            _node_matrix({"matrix": [1.0] * 15})
+
+        pos = np.array([[0, 0, 0], [1, 0, 0], [0, 1, 0]], dtype=np.float32)
+        with self.assertRaises(ValueError):
+            _mesh_from_indexed(pos, np.array([-1, 0, 1], dtype=np.int64))
+        with self.assertRaises(ValueError):
+            _mesh_from_indexed(pos, None, scale=0.0)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            bad_obj = Path(tmp) / "zero_idx.obj"
+            bad_obj.write_text("v 0 0 0\nv 1 0 0\nv 0 1 0\nf 0 1 2\n", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                load_obj(bad_obj)
+
+            oob_obj = Path(tmp) / "oob.obj"
+            oob_obj.write_text("v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 99\n", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                load_obj(oob_obj)
+
+            nan_stl = Path(tmp) / "nan.stl"
+            nan_stl.write_text(
+                "solid s\nfacet normal 0 0 1\nouter loop\nvertex nan 0 0\nvertex 1 0 0\nvertex 0 1 0\nendloop\nendfacet\nendsolid s\n",
+                encoding="utf-8",
+            )
+            with self.assertRaises(ValueError):
+                load_stl(nan_stl)
+
+
+class RendererAndPipelineHardeningTests(unittest.TestCase):
+    def test_renderer_geometry_and_backend_guards(self):
+        with self.assertRaises(ValueError):
+            _parse_device_index(True)
+        with self.assertRaises(ValueError):
+            _create_context(backend="vulkan_unknown")
+
+        s = Scene()
+        inst = s.add(box(1, 1, 1), Material("#8899aa"))
+        object.__setattr__(inst, "transform", np.diag([1.0, 0.0, 1.0]))
+        with self.assertRaises(ValueError):
+            _geometry(s)
+
+        mat_sun = _sun_matrix(np.array([[1e16, 0.0, 0.0]], dtype=np.float64), np.array([0.0, 0.0, 1.0]))
+        self.assertTrue(np.isfinite(mat_sun).all())
+
+        p = np.array([[0, 0, 0], [1, 0, 0], [0, 1, 0]], dtype=np.float32)
+        n = np.array([[0, 0, 1], [0, 0, 1], [0, 0, 1]], dtype=np.float32)
+        mesh = Mesh(p, n)
+        p[0, 0] = np.nan
+        self.assertTrue(np.isfinite(mesh.positions).all())
+
+        with self.assertRaises(ValueError):
+            Camera.look_at((0, 0, 5), (0, 0, 0)).matrix(0.0)
+        with self.assertRaises(ValueError):
+            cylinder(height=float("nan"))
+        with self.assertRaises(ValueError):
+            lathe([(float("nan"), 0.0), (1.0, 1.0)])
+        with self.assertRaises(ValueError):
+            ring(float("inf"), 0.5)
+        with self.assertRaises(ValueError):
+            triangles([[float("nan"), 0, 0], [1, 0, 0], [0, 1, 0]], [[0, 1, 2]])
+
+    def test_antiparallel_light_closed_renderer_and_negative_colors(self):
+        with Renderer(64, 48, shadow_size=128, samples=1) as r:
+            cam = Camera.look_at((0.0, 0.0, 4.0), (0.0, 0.0, 0.0), fov=40)
+            s_pbr = Scene(sun=Sun(direction=(0.0, 0.0, -1.0), power=2.5), pbr=True, reflection_z=-0.5)
+            s_pbr.add(box(2.0, 2.0, 0.2), Material("#aabbcc", roughness=0.2, metallic=0.8, reflection=0.5, clearcoat=0.8))
+            rgb = r.render(s_pbr, cam)
+            self.assertEqual(rgb.shape, (48, 64, 3))
+
+            s_bad = Scene(fill_color=(-0.2, 0.5, 0.5))
+            with self.assertRaises(ValueError):
+                r.render(s_bad, cam)
+        with self.assertRaises(RuntimeError):
+            r.render(Scene(), Camera.look_at((0, 0, 4), (0, 0, 0)))
+
+    def test_output_strict_bool_and_encode_mp4_validation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaises(ValueError):
+                render_sequence(None, lambda t: None, tmp, count=True)
+            with self.assertRaises(ValueError):
+                encode_mp4(tmp, Path(tmp) / "a.mp4", fps=True)
+            with self.assertRaises(ValueError):
+                encode_mp4(tmp, Path(tmp) / "a.mp4", crf=99)
+            with self.assertRaises(ValueError):
+                encode_mp4(tmp, Path(tmp) / "a.mp4", preset="-evil")
+            odd_png = Path(tmp) / "frame_000000.png"
+            save_png(odd_png, np.zeros((31, 33, 3), dtype=np.uint8))
+            with self.assertRaises(ValueError):
+                encode_mp4(tmp, Path(tmp) / "a.mp4")
+
+    def test_safe_setup_linux_wheelhouse_validation(self):
+        core_dir = Path(__file__).resolve().parents[1]
+        spec = importlib.util.spec_from_file_location("safe_setup", core_dir / "safe_setup.py")
+        ss = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(ss)
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp) / "work"
+            work.mkdir()
+            with patch.object(ss.sys, "platform", "linux"), patch.object(ss, "preflight", return_value=({"platform": "linux"}, None)):
+                with self.assertRaises(ValueError):
+                    ss.prepare(work, None, [], Path(tmp) / "missing_wheels", download=False)
+                empty_w = Path(tmp) / "empty_wheels"
+                empty_w.mkdir()
+                with self.assertRaises(ValueError):
+                    ss.prepare(work, None, [], empty_w, download=False)
+
+
+if __name__ == "__main__":
+    unittest.main()

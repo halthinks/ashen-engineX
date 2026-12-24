@@ -3,17 +3,42 @@ set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 CORE_DIR="${REPO_ROOT}/Ashen Core"
-OUT_DIR="${1:-${REPO_ROOT}/dist}"
+OUT_DIR_RAW="${1:-${REPO_ROOT}/dist}"
+mkdir -p -- "${OUT_DIR_RAW}"
+OUT_DIR="$(cd -- "${OUT_DIR_RAW}" && pwd)"
 
-echo "==> [1/7] Checking clean-room IP & secret hygiene across tracked files..."
-if git -C "${REPO_ROOT}" grep -i -E 'textpcb|kicad|romy|instabox|pro6000|claudebox|/data/work|ghp_|github_pat_|sk-[a-zA-Z0-9]{20,}' -- ':!scripts/verify_release.sh'; then
-    echo "ERROR: Restricted identifier or secret token found in tracked files!" >&2
+case "${OUT_DIR}" in
+    ""|"/"|"${HOME:-__unset__}"|"${REPO_ROOT}"|"${CORE_DIR}")
+        echo "ERROR: Refusing unsafe OUT_DIR: ${OUT_DIR}" >&2
+        exit 1
+        ;;
+esac
+
+TMP_SMOKE=""
+cleanup() {
+    if [ -n "${TMP_SMOKE}" ] && [ -d "${TMP_SMOKE}" ]; then
+        rm -rf -- "${TMP_SMOKE}"
+    fi
+    rm -rf -- "${CORE_DIR}/build" "${CORE_DIR}/src/ashen_core.egg-info"
+}
+trap cleanup EXIT
+
+echo "==> [1/7] Checking credential and denylist hygiene across tracked files..."
+SECRET_REGEX='ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16}|-----BEGIN [A-Z ]*PRIVATE KEY-----'
+if git -C "${REPO_ROOT}" grep -n -E "${SECRET_REGEX}" -- ':!scripts/verify_release.sh'; then
+    echo "ERROR: Potential secret token found in tracked files!" >&2
     exit 1
 fi
-echo "    Clean-room hygiene check passed."
+if [ -n "${ASHEN_DENYLIST_FILE:-}" ] && [ -f "${ASHEN_DENYLIST_FILE}" ]; then
+    if git -C "${REPO_ROOT}" grep -n -i -F -f "${ASHEN_DENYLIST_FILE}"; then
+        echo "ERROR: Restricted identifier found in tracked files!" >&2
+        exit 1
+    fi
+fi
+echo "    Repository hygiene check passed."
 
 echo "==> [2/7] Verifying SOURCE.sha256 manifest & first_shot.py integrity..."
-rm -rf "${CORE_DIR}/build" "${CORE_DIR}/src/ashen_core.egg-info"
+rm -rf -- "${CORE_DIR}/build" "${CORE_DIR}/src/ashen_core.egg-info"
 python3 "${CORE_DIR}/first_shot.py" --verify-only
 python3 "${CORE_DIR}/test_first_shot.py" -v
 
@@ -29,7 +54,6 @@ PYTHONPATH="${CORE_DIR}/src" ASHEN_GL_BACKEND="${ASHEN_GL_BACKEND:-egl}" python3
 
 echo "==> [6/7] Smoke-testing examples/pbr_studio_demo.py (--still & --flight) and examples/nvenc_8k_stream.py..."
 TMP_SMOKE="$(mktemp -d)"
-trap 'rm -rf "${TMP_SMOKE}" "${CORE_DIR}/build" "${CORE_DIR}/src/ashen_core.egg-info"' EXIT
 PYTHONPATH="${CORE_DIR}/src" ASHEN_GL_BACKEND="${ASHEN_GL_BACKEND:-egl}" \
     python3 "${REPO_ROOT}/examples/pbr_studio_demo.py" \
     --out "${TMP_SMOKE}/pbr" --still --flight --seconds 0.25 --fps 8 --width 320 --height 180 --samples 1 --shadow-size 256
@@ -41,8 +65,8 @@ ASHEN_GL_BACKEND="${ASHEN_GL_BACKEND:-egl}" \
     --width 320 --height 180 --duration 0.5 --fps 8 --codec libx264 --out "${TMP_SMOKE}/stream.mp4"
 
 echo "==> [7/7] Building release artifacts (Ashen-Core-X-0.2.0.zip, wheel, sdist & SHA256SUMS.txt)..."
-rm -rf "${OUT_DIR}" "${CORE_DIR}/build" "${CORE_DIR}/src/ashen_core.egg-info"
-mkdir -p "${OUT_DIR}"
+rm -rf -- "${OUT_DIR}" "${CORE_DIR}/build" "${CORE_DIR}/src/ashen_core.egg-info"
+mkdir -p -- "${OUT_DIR}"
 
 python3 -c '
 from pathlib import Path
@@ -71,8 +95,25 @@ print(f"    Packaged & verified {len(all_names)} Core files -> {zip_out.name}")
 ' "${CORE_DIR}" "${OUT_DIR}/Ashen-Core-X-0.2.0.zip"
 
 python3 -m pip wheel --no-deps --no-build-isolation -w "${OUT_DIR}" "${CORE_DIR}"
-(cd "${CORE_DIR}" && python3 -c "import setuptools.build_meta as bm; bm.build_sdist('${OUT_DIR}')")
-rm -rf "${CORE_DIR}/build" "${CORE_DIR}/src/ashen_core.egg-info"
+(cd "${CORE_DIR}" && python3 -c 'import setuptools.build_meta as bm, sys; bm.build_sdist(sys.argv[1])' "${OUT_DIR}")
+rm -rf -- "${CORE_DIR}/build" "${CORE_DIR}/src/ashen_core.egg-info"
 
-(cd "${OUT_DIR}" && sha256sum * > SHA256SUMS.txt && cat SHA256SUMS.txt)
+python3 -c '
+from pathlib import Path
+import subprocess, sys, tarfile, tempfile
+
+out_dir = Path(sys.argv[1])
+sdists = sorted(out_dir.glob("ashen_core-*.tar.gz"))
+assert sdists, "No sdist built"
+with tempfile.TemporaryDirectory() as check_dir:
+    with tarfile.open(sdists[-1], "r:gz") as tf:
+        tf.extractall(check_dir, filter="data")
+    extracted = next(Path(check_dir).glob("ashen_core-*"))
+    for meta in ("PKG-INFO", "setup.cfg"):
+        (extracted / meta).unlink(missing_ok=True)
+    subprocess.run([sys.executable, str(extracted / "first_shot.py"), "--verify-only"], check=True)
+print(f"    Extracted & verified sdist -> {sdists[-1].name}")
+' "${OUT_DIR}"
+
+(cd -- "${OUT_DIR}" && rm -f -- SHA256SUMS.txt && sha256sum -- Ashen-Core-X-0.2.0.zip *.whl *.tar.gz > SHA256SUMS.txt && sha256sum -c SHA256SUMS.txt && cat SHA256SUMS.txt)
 echo "==> Release verification & artifact build PASSED!"

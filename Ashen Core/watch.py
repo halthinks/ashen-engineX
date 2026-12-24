@@ -41,8 +41,13 @@ def picture(files, size):
     stream = io.BytesIO()
     canvas.save(stream, 'WEBP', lossless=False, quality=91, method=1)
     raw = stream.getvalue()
-    data = raw[20:20+int.from_bytes(raw[16:20], 'little')]
-    if (raw[8:16] != b'WEBPVP8 ' or data[0] & 1 or data[3:6] != b'\x9d\x01\x2a'
+    if len(raw) < 20 or raw[8:16] != b'WEBPVP8 ':
+        raise ValueError("Expected one VP8 key frame")
+    chunk_len = int.from_bytes(raw[16:20], 'little')
+    if chunk_len < 10 or 20 + chunk_len > len(raw):
+        raise ValueError("Truncated VP8 key frame")
+    data = raw[20:20 + chunk_len]
+    if (data[0] & 1 or data[3:6] != b'\x9d\x01\x2a'
             or struct.unpack('<HH', data[6:10]) != canvas.size):
         raise ValueError("Expected one VP8 key frame")
     return data

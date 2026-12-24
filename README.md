@@ -1,6 +1,6 @@
 # Ashen Engine
 
-**ashen-engineX 0.2.0 · Headless Linux EGL, Cook-Torrance GGX PBR, 3D Mesh Loaders & 8K NVENC** · Apache-2.0 fork of Ashen Engine adding native headless Linux OpenGL 3.3 EGL (`ashen doctor`, `scripts/setup_linux.sh`, [LINUX.md](LINUX.md)), backward-compatible Cook-Torrance GGX PBR + clearcoat/emissive + ACES filmic shading, `OBJ`/`STL`/`GLB` 3D mesh loaders (`examples/pbr_studio_demo.py`), FFmpeg H.264 MP4 CLI export (`ashen encode`, `ashen sequence --mp4`), and zero-disk-bloat 8K HEVC NVENC streaming (`examples/nvenc_8k_stream.py`). Includes `Camera(..., roll=...)` banking, linear-light temporal motion blur (`--subframes 1..128`), BT.709 frame-tagged MP4 export compatible with FFmpeg 5–8, and `glcontext`-safe `ASHEN_GL_BACKEND=x11` support. Verified at **34/34 tests passing** on headless EGL and **9.08 fps sustained at true 8K UHD (`7680×4320`, `301.25 MP/s`)** on NVIDIA RTX PRO 6000 Blackwell.
+**ashen-engineX 0.2.0 · Headless Linux EGL, Cook-Torrance GGX PBR, 3D Mesh Loaders & 8K NVENC** · Apache-2.0 fork of Ashen Engine adding native headless Linux OpenGL 3.3 EGL (`ashen doctor`, `scripts/setup_linux.sh`, [LINUX.md](LINUX.md)), backward-compatible Cook-Torrance GGX PBR + clearcoat/emissive + ACES filmic shading, `OBJ`/`STL`/`GLB` 3D mesh loaders (`examples/pbr_studio_demo.py`), FFmpeg H.264 MP4 CLI export (`ashen encode`, `ashen sequence --mp4`), and zero-disk-bloat 8K HEVC NVENC streaming (`examples/nvenc_8k_stream.py`). Includes `Camera(..., roll=...)` banking, linear-light temporal motion blur (`--subframes 1..128`), BT.709 frame-tagged MP4 export compatible with FFmpeg 5–8, and `glcontext`-safe `ASHEN_GL_BACKEND=x11` support. Verified at **43/43 tests passing** on headless EGL and **9.08 fps sustained at true 8K UHD (`7680×4320`, `301.25 MP/s`)** on NVIDIA RTX PRO 6000 Blackwell.
 
 **What would you like the audience to see?** Describe a shot in your own language. You can start with your own idea or try a film below.
 
@@ -34,9 +34,9 @@ If you can’t work on or inspect this PC, explain why. Give one short handoff i
 
 > Help me make this shot on my PC. Read both guides, check the files and ask before downloading, installing, using graphics or making the whole film. Keep every take.
 
-## Windows · 0.1.0rc6
+## Windows · Upstream 0.1.0rc6 baseline (pre-fork)
 
-Use the named assets in [Releases](https://github.com/nkieswetter/ashen-engine/releases/tag/v0.1.0rc6). Have the assistant check the sizes below and compare each ZIP’s SHA-256 with the [owner’s independent fingerprints](https://ashenengine.com/help/ashen-rc6.sha256) and any separate pins before extraction. Stop and [get help](https://ashenengine.com/help/) if anything is missing or different. The named ZIPs include editable source. For a verified Windows setup, skip GitHub’s automatic source archives and Code → Download ZIP.
+Use the named upstream assets in [Releases](https://github.com/nkieswetter/ashen-engine/releases/tag/v0.1.0rc6) (note: those upstream `0.1.0rc6` archives predate `ashen-engineX 0.2.0` Linux EGL, PBR, 3D mesh loader, and MP4 features). Have the assistant check the sizes below and compare each ZIP’s SHA-256 with the [owner’s independent fingerprints](https://ashenengine.com/help/ashen-rc6.sha256) and any separate pins before extraction. Stop and [get help](https://ashenengine.com/help/) if anything is missing or different. The named ZIPs include editable source. For a verified Windows setup, skip GitHub’s automatic source archives and Code → Download ZIP.
 
 Core is 2,677,544 bytes. Bridge is 72,111,117 bytes. Allow 1 GB for Core or 5 GB for both and two flights. Use Windows x64, compatible graphics and a supported 64-bit Python 3.14. Built-in graphics can work. Your assistant can check for you.
 
@@ -46,10 +46,10 @@ Ashen needs no account. Downloads and some trust checks need internet. Once prep
 
 ## What you can use
 
-See LICENSE.txt, NOTICE, NOTICES.md, CC-BY-4.0.txt and WHAT_CAN_I_DO.md in each download. Apache-2.0 covers eligible original software and guide text as listed. CC BY 4.0 covers the named pictures and textures. The USGS terrain and separately installed dependencies have their own terms. Keep the appropriate notices and attribution with anything you share.
+See [LICENSE](LICENSE) (and `Ashen Core/LICENSE.txt`), [NOTICE](NOTICE), [Ashen Core/NOTICES.md](Ashen%20Core/NOTICES.md), `Ashen Core/CC-BY-4.0.txt`, and `Ashen Core/WHAT_CAN_I_DO.md`. Apache-2.0 covers eligible original software and guide text as listed. CC BY 4.0 covers the named pictures and textures. The USGS terrain and separately installed dependencies have their own terms. Keep the appropriate notices and attribution with anything you share.
 
 Copyright 2026 Nick
 
-Ashen Engine was created and directed by Nick, with AI-assisted development.
+Ashen Engine was created and directed by Nick, with AI-assisted development. Fork modifications (`ashen-engineX` 0.2.0) Copyright 2026 `halthinks` under Apache-2.0 — see [NOTICE](NOTICE) and [Ashen Core/NOTICES.md](Ashen%20Core/NOTICES.md).
 
-[Help](https://ashenengine.com/help/) · [Contact](mailto:support@ashenengine.com)
+[Fork Issues](https://github.com/halthinks/ashen-engineX/issues) · [Upstream Help](https://ashenengine.com/help/) · [Upstream Contact](mailto:support@ashenengine.com)

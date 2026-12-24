@@ -44,7 +44,7 @@ def _nvidia_egl_hint(device: dict, backend: str, *, platform: str | None = None)
 
 
 def _add_gl_args(cmd):
-    cmd.add_argument("--backend", default=None, help="OpenGL context backend (auto, egl, x11, osmesa)")
+    cmd.add_argument("--backend", default=None, choices=("auto", "default", "egl", "x11", "osmesa", "wgl", "cgl", "headless"), help="OpenGL context backend (auto, egl, x11, osmesa)")
     cmd.add_argument("--device-index", type=int, default=None, help="EGL GPU device index on Linux")
 
 
@@ -82,7 +82,7 @@ def main(argv=None):
     enc_cmd.add_argument("--start", type=int, default=0)
     enc_cmd.add_argument("--frames", type=int, default=None)
     enc_cmd.add_argument("--crf", type=int, default=17)
-    enc_cmd.add_argument("--preset", default="medium")
+    enc_cmd.add_argument("--preset", default="medium", choices=("ultrafast", "superfast", "veryfast", "faster", "fast", "medium", "slow", "slower", "veryslow", "placebo"))
     enc_cmd.add_argument("--overwrite", action="store_true")
 
     args = parser.parse_args(argv)
@@ -133,6 +133,17 @@ def main(argv=None):
                 delta = np.asarray(camera.eye) - camera.target
                 camera = Camera.orbit(camera.target, float(np.linalg.norm(delta)), 26, 24, camera.fov)
             return scene, camera
+
+        if args.command == "sequence":
+            if args.frames < 1 or args.start < 0 or not math.isfinite(args.fps) or args.fps <= 0:
+                raise ValueError("sequence requires --frames >= 1, --start >= 0, and finite --fps > 0")
+            if not (1 <= args.subframes <= 128) or not math.isfinite(args.shutter) or not (0.0 < args.shutter <= 1.0):
+                raise ValueError("sequence requires --subframes in 1..128 and --shutter in (0, 1]")
+            if args.mp4 is not None:
+                if args.width <= 0 or args.height <= 0 or (args.width % 2) != 0 or (args.height % 2) != 0:
+                    raise ValueError("sequence --mp4 requires positive even --width and --height")
+                if not (0 <= args.crf <= 51):
+                    raise ValueError("--crf must be between 0 and 51")
 
         with Renderer(args.width, args.height, backend=args.backend, device_index=args.device_index) as renderer:
             if args.command == "render":

@@ -13,6 +13,7 @@ Verified at 9.08 fps sustained at 7680x4320 (301.25 MP/s) on NVIDIA RTX PRO 6000
 import argparse
 import math
 import os
+from pathlib import Path
 import subprocess
 import time
 from typing import List, Tuple
@@ -400,6 +401,14 @@ def main() -> None:
     ap.add_argument("--audio", default=None, help="Optional audio file to mux via AAC 320k")
     ap.add_argument("--keyframe", default=None, help="Render a single preview image instead of video")
     args = ap.parse_args()
+    if args.width <= 0 or args.height <= 0:
+        ap.error("--width and --height must be positive integers")
+    if not args.keyframe and (args.width % 2 != 0 or args.height % 2 != 0):
+        ap.error("--width and --height must be even for yuv420p video encoding")
+    if args.fps <= 0:
+        ap.error("--fps must be a positive integer")
+    if not math.isfinite(args.duration) or args.duration <= 0:
+        ap.error("--duration must be a finite positive number")
 
     cube_inst = build_procedural_corridor()
     ctx = moderngl.create_standalone_context(backend="egl")
@@ -418,11 +427,13 @@ def main() -> None:
         ],
     )
     quad = np.array([-1, -1, 1, -1, 1, 1, -1, -1, 1, 1, -1, 1], dtype=np.float32)
-    vao_quad = ctx.vertex_array(prog_post, [(ctx.buffer(quad.tobytes()), "2f", "in_pos")])
+    vbo_quad = ctx.buffer(quad.tobytes())
+    vao_quad = ctx.vertex_array(prog_post, [(vbo_quad, "2f", "in_pos")])
 
     tex_scene = ctx.texture((args.width, args.height), 4, dtype="f2")
     tex_scene.filter = (moderngl.LINEAR, moderngl.LINEAR)
-    fbo_scene = ctx.framebuffer(color_attachments=[tex_scene], depth_attachment=ctx.depth_renderbuffer((args.width, args.height)))
+    depth_scene = ctx.depth_renderbuffer((args.width, args.height))
+    fbo_scene = ctx.framebuffer(color_attachments=[tex_scene], depth_attachment=depth_scene)
     tex_out = ctx.texture((args.width, args.height), 3, dtype="f1")
     fbo_out = ctx.framebuffer(color_attachments=[tex_out])
 
@@ -460,43 +471,76 @@ def main() -> None:
         vao_quad.render(moderngl.TRIANGLES)
         return fbo_out.read(components=3)
 
-    if args.keyframe:
-        raw = render_frame(args.duration * 0.35)
-        im = Image.frombytes("RGB", (args.width, args.height), raw).transpose(Image.Transpose.FLIP_TOP_BOTTOM)
-        im.save(args.keyframe)
-        print(f"[DONE] Saved keyframe {args.keyframe} ({os.path.getsize(args.keyframe):,} bytes)", flush=True)
-        return
+    try:
+        if args.keyframe:
+            kf_path = Path(args.keyframe).resolve()
+            kf_path.parent.mkdir(parents=True, exist_ok=True)
+            raw = render_frame(args.duration * 0.35)
+            im = Image.frombytes("RGB", (args.width, args.height), raw).transpose(Image.Transpose.FLIP_TOP_BOTTOM)
+            im.save(kf_path)
+            print(f"[DONE] Saved keyframe {kf_path} ({kf_path.stat().st_size:,} bytes)", flush=True)
+            return
 
-    total_frames = int(round(args.fps * args.duration))
-    raw_out = args.out.replace(".mp4", "_video_only.mp4") if args.audio else args.out
-    cmd = build_ffmpeg_cmd(args.width, args.height, args.fps, args.codec, args.bitrate, raw_out)
-    proc = subprocess.Popen(cmd, stdin=subprocess.PIPE)
-    assert proc.stdin is not None
+        total_frames = max(1, int(round(args.fps * args.duration)))
+        out_path = Path(args.out).resolve()
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        audio_path = Path(args.audio).resolve() if args.audio else None
+        if audio_path is not None and not audio_path.is_file():
+            raise FileNotFoundError(f"Audio input file not found: {audio_path}")
 
-    t0 = time.time()
-    for fi in range(total_frames):
-        proc.stdin.write(render_frame(fi / args.fps))
-        if (fi + 1) % max(1, args.fps) == 0 or fi == total_frames - 1:
-            dt = max(time.time() - t0, 1e-3)
-            print(f"[FRAME {fi + 1}/{total_frames}] {(fi + 1) / dt:.2f} fps | elapsed {dt:.1f}s", flush=True)
+        if audio_path is not None:
+            raw_path = out_path.with_name(f"{out_path.stem}_video_only{out_path.suffix or '.mp4'}")
+            if raw_path == out_path:
+                raw_path = out_path.with_name(f"{out_path.name}.video_only.mp4")
+        else:
+            raw_path = out_path
 
-    proc.stdin.close()
-    if proc.wait() != 0:
-        raise RuntimeError("ffmpeg encoding failed")
+        cmd = build_ffmpeg_cmd(args.width, args.height, args.fps, args.codec, args.bitrate, str(raw_path))
+        proc = subprocess.Popen(cmd, stdin=subprocess.PIPE)
+        assert proc.stdin is not None
+        pipe_failed = False
+        try:
+            t0 = time.time()
+            for fi in range(total_frames):
+                try:
+                    proc.stdin.write(render_frame(fi / args.fps))
+                except BrokenPipeError:
+                    pipe_failed = True
+                    break
+                if (fi + 1) % max(1, args.fps) == 0 or fi == total_frames - 1:
+                    dt = max(time.time() - t0, 1e-3)
+                    print(f"[FRAME {fi + 1}/{total_frames}] {(fi + 1) / dt:.2f} fps | elapsed {dt:.1f}s", flush=True)
+        finally:
+            if proc.stdin and not proc.stdin.closed:
+                try:
+                    proc.stdin.close()
+                except BrokenPipeError:
+                    pass
+            rc = proc.wait()
+        if pipe_failed or rc != 0:
+            raise RuntimeError(f"ffmpeg encoding failed (exit code {rc})")
 
-    if args.audio:
-        subprocess.run(
-            [
-                "ffmpeg", "-y", "-hide_banner", "-loglevel", "warning",
-                "-i", raw_out, "-i", args.audio,
-                "-c:v", "copy", "-c:a", "aac", "-b:a", "320k",
-                "-movflags", "+faststart", "-shortest", args.out,
-            ],
-            check=True,
-        )
-        os.remove(raw_out)
+        if audio_path is not None:
+            try:
+                subprocess.run(
+                    [
+                        "ffmpeg", "-y", "-hide_banner", "-loglevel", "warning",
+                        "-i", str(raw_path), "-i", str(audio_path),
+                        "-c:v", "copy", "-c:a", "aac", "-b:a", "320k",
+                        "-movflags", "+faststart", "-shortest", str(out_path),
+                    ],
+                    check=True,
+                )
+            finally:
+                raw_path.unlink(missing_ok=True)
 
-    print(f"[COMPLETE] {args.out} ({os.path.getsize(args.out) / (1024 * 1024):.2f} MiB)", flush=True)
+        print(f"[COMPLETE] {out_path} ({out_path.stat().st_size / (1024 * 1024):.2f} MiB)", flush=True)
+    finally:
+        for obj in (fbo_out, tex_out, fbo_scene, depth_scene, tex_scene, vao_quad, vbo_quad, vao_cube, vbo_inst, vbo_cube, prog_post, prog_inst, ctx):
+            try:
+                obj.release()
+            except Exception:
+                pass
 
 
 if __name__ == "__main__":

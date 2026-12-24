@@ -8,7 +8,7 @@ recursive-include src/ashen_core/docs *.md
 include windows-runtime.lock windows-build.lock
 include TESTING.md
 
-include START_HERE.md first_shot.py shot.py gallery.py watch.py scene.py test_first_shot.py
+include START_HERE.md first_shot.py safe_setup.py recover_python.ps1 shot.py gallery.py watch.py scene.py test_first_shot.py
 include SOURCE.sha256 .gitattributes
 include PICTURES.md
 recursive-include pictures *.jpg

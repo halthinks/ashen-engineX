@@ -38,7 +38,7 @@ fi
 # On Google Colab / GPU containers, libEGL_nvidia.so.0 is often mounted (e.g. /usr/lib64-nvidia)
 # without /usr/share/glvnd/egl_vendor.d/10_nvidia.json, causing libglvnd to fall back to Mesa llvmpipe.
 if command -v nvidia-smi >/dev/null 2>&1 && [ ! -f /usr/share/glvnd/egl_vendor.d/10_nvidia.json ]; then
-    NVIDIA_EGL="$(ldconfig -p 2>/dev/null | awk '/libEGL_nvidia\.so\.0/{print $NF; exit}' || true)"
+    NVIDIA_EGL="$(ldconfig -p 2>/dev/null | awk -F'=> ' '/libEGL_nvidia\.so\.0/{print $2; exit}' || true)"
     if [ -z "${NVIDIA_EGL}" ]; then
         for cand in /usr/lib64-nvidia/libEGL_nvidia.so.0 /usr/lib/x86_64-linux-gnu/libEGL_nvidia.so.0 /usr/local/nvidia/lib64/libEGL_nvidia.so.0; do
             if [ -f "${cand}" ]; then
@@ -48,14 +48,24 @@ if command -v nvidia-smi >/dev/null 2>&1 && [ ! -f /usr/share/glvnd/egl_vendor.d
         done
     fi
     if [ -n "${NVIDIA_EGL}" ]; then
-        echo "==> Registering NVIDIA EGL ICD (/usr/share/glvnd/egl_vendor.d/10_nvidia.json -> ${NVIDIA_EGL})..."
-        SUDO=""
-        if [ "$(id -u)" -ne 0 ] && command -v sudo >/dev/null 2>&1; then
-            SUDO="sudo"
+        NVIDIA_EGL_REAL="$(realpath -e -- "${NVIDIA_EGL}" 2>/dev/null || true)"
+        if [ -z "${NVIDIA_EGL_REAL}" ] || [ ! -f "${NVIDIA_EGL_REAL}" ]; then
+            echo "WARNING: Ignoring non-existent NVIDIA EGL path: ${NVIDIA_EGL}" >&2
+        elif [ -n "$(find "${NVIDIA_EGL_REAL}" -maxdepth 0 \( ! -user root -o -perm /022 \) 2>/dev/null)" ]; then
+            echo "WARNING: Refusing untrusted NVIDIA EGL library (must be root-owned and not group/world-writable): ${NVIDIA_EGL_REAL}" >&2
+        else
+            echo "==> Registering NVIDIA EGL ICD (/usr/share/glvnd/egl_vendor.d/10_nvidia.json -> ${NVIDIA_EGL_REAL})..."
+            SUDO=""
+            if [ "$(id -u)" -ne 0 ] && command -v sudo >/dev/null 2>&1; then
+                SUDO="sudo"
+            fi
+            ${SUDO} mkdir -p /usr/share/glvnd/egl_vendor.d
+            ICD_JSON="$(python3 -c 'import json, sys; print(json.dumps({"file_format_version": "1.0.0", "ICD": {"library_path": sys.argv[1]}}, indent=2))' "${NVIDIA_EGL_REAL}")"
+            TMP_ICD="$(${SUDO} mktemp /usr/share/glvnd/egl_vendor.d/.10_nvidia.json.XXXXXX)"
+            printf '%s\n' "${ICD_JSON}" | ${SUDO} tee "${TMP_ICD}" >/dev/null
+            ${SUDO} chmod 0644 "${TMP_ICD}"
+            ${SUDO} mv -f "${TMP_ICD}" /usr/share/glvnd/egl_vendor.d/10_nvidia.json
         fi
-        ${SUDO} mkdir -p /usr/share/glvnd/egl_vendor.d
-        printf '{\n  "file_format_version": "1.0.0",\n  "ICD": {\n    "library_path": "%s"\n  }\n}\n' "${NVIDIA_EGL}" \
-            | ${SUDO} tee /usr/share/glvnd/egl_vendor.d/10_nvidia.json >/dev/null
     fi
 fi
 
@@ -64,7 +74,7 @@ PIP_FLAGS=()
 if [ -z "${VIRTUAL_ENV:-}" ] && [ -z "${CONDA_PREFIX:-}" ] && [ "$(id -u)" -ne 0 ]; then
     PIP_FLAGS+=(--user)
 fi
-python3 -m pip install --quiet "${PIP_FLAGS[@]}" -e "${CORE_DIR}"
+python3 -m pip install --quiet ${PIP_FLAGS[@]+"${PIP_FLAGS[@]}"} -e "${CORE_DIR}"
 
 echo "==> Running ashen doctor..."
 python3 -m ashen_core doctor
