@@ -572,11 +572,35 @@ def load_glb(path: str | Path, *, scale: float = 1.0, center: bool = False, y_up
                 raise ValueError("normalTexture.scale must be finite and nonnegative")
             norm_scale = float(raw_ns)
         em_tex = _texture_for(m.get("emissiveTexture"), "emissiveTexture")
+        occ_info = m.get("occlusionTexture")
+        occ_tex = _texture_for(occ_info, "occlusionTexture")
+        occ_strength = 1.0
+        if occ_info is not None:
+            raw_os = occ_info.get("strength", 1.0)
+            if isinstance(raw_os, bool) or not isinstance(raw_os, (int, float)) or not math.isfinite(float(raw_os)) or not (0.0 <= float(raw_os) <= 1.0):
+                raise ValueError("occlusionTexture.strength must be finite and lie in [0, 1]")
+            occ_strength = float(raw_os)
+
+        raw_alpha_mode = m.get("alphaMode", "OPAQUE")
+        if not isinstance(raw_alpha_mode, str) or raw_alpha_mode not in ("OPAQUE", "MASK", "BLEND"):
+            raise ValueError(f"Unsupported GLB alphaMode: {raw_alpha_mode!r}")
+        raw_cutoff = m.get("alphaCutoff", 0.5)
+        if isinstance(raw_cutoff, bool) or not isinstance(raw_cutoff, (int, float)) or not math.isfinite(float(raw_cutoff)) or not (0.0 <= float(raw_cutoff) <= 1.0):
+            raise ValueError("GLB alphaCutoff must be finite and lie in [0, 1]")
+        alpha_cutoff = float(raw_cutoff)
 
         default_base = [1.0, 1.0, 1.0, 1.0] if base_tex is not None else [0.8, 0.8, 0.8, 1.0]
         default_metal = 1.0 if mr_tex is not None else 0.0
         default_rough = 1.0 if mr_tex is not None else 0.6
         base = pbr.get("baseColorFactor", default_base)
+        if not isinstance(base, (list, tuple)) or len(base) < 3:
+            raise ValueError("baseColorFactor must contain at least 3 numbers")
+        alpha_val = 1.0
+        if len(base) >= 4:
+            raw_a = base[3]
+            if isinstance(raw_a, bool) or not isinstance(raw_a, (int, float)) or not math.isfinite(float(raw_a)) or not (0.0 <= float(raw_a) <= 1.0):
+                raise ValueError("baseColorFactor alpha must be finite and lie in [0, 1]")
+            alpha_val = float(raw_a)
         metallic = float(pbr.get("metallicFactor", default_metal))
         roughness = float(pbr.get("roughnessFactor", default_rough))
         emissive = m.get("emissiveFactor", [0.0, 0.0, 0.0])
@@ -608,6 +632,11 @@ def load_glb(path: str | Path, *, scale: float = 1.0, center: bool = False, y_up
             normal_texture=norm_tex,
             emissive_texture=em_tex,
             normal_scale=norm_scale,
+            occlusion_texture=occ_tex,
+            occlusion_strength=occ_strength,
+            alpha=alpha_val,
+            alpha_mode=raw_alpha_mode,
+            alpha_cutoff=alpha_cutoff,
         )
         decoded_materials[idx] = built
         return built

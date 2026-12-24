@@ -88,9 +88,16 @@ def _matrix(program, name, value):
     program[name].write(np.asarray(value.T, dtype='f4').tobytes())
 
 
+_ALPHA_MODE_IDS = {"OPAQUE": 0, "MASK": 1, "BLEND": 2}
+_MAX_SORTED_BLEND_TRIS = 250_000
+
+
 def _geometry_batches(scene):
-    batches = []
-    casters = []
+    opaque_batches = []
+    blend_items = []
+    solid_casters = []
+    masked_casters = []
+    caster_positions = []
     current_key = None
     current_chunks = []
 
@@ -124,32 +131,69 @@ def _geometry_batches(scene):
             mat.emissive_linear_rgb(),
         ]
         chunk = np.column_stack((pos, normals, uvs, np.broadcast_to(attrs, (len(pos), 11)))).astype('f4')
+        mode_id = _ALPHA_MODE_IDS[mat.alpha_mode]
+        eff_alpha = 1.0 if mode_id == 0 else float(mat.alpha)
+        eff_cutoff = float(mat.alpha_cutoff) if mode_id == 1 else 0.0
         tex_key = (
             mat.base_texture,
             mat.metallic_roughness_texture,
             mat.normal_texture,
             mat.emissive_texture,
+            mat.occlusion_texture,
             float(mat.normal_scale) if mat.normal_texture is not None else 1.0,
+            float(mat.occlusion_strength) if mat.occlusion_texture is not None else 1.0,
+            mode_id,
+            eff_alpha,
+            eff_cutoff,
         )
-        if current_chunks and tex_key != current_key:
-            batches.append((np.concatenate(current_chunks), current_key))
-            current_chunks = [chunk]
-            current_key = tex_key
+        if mode_id == 2:
+            centroid = pos.mean(axis=0).astype('f8')
+            blend_items.append((chunk, tex_key, centroid))
         else:
-            current_chunks.append(chunk)
-            current_key = tex_key
+            if current_chunks and tex_key != current_key:
+                opaque_batches.append((np.concatenate(current_chunks), current_key))
+                current_chunks = [chunk]
+                current_key = tex_key
+            else:
+                current_chunks.append(chunk)
+                current_key = tex_key
+
         if item.casts_shadow:
-            casters.append(pos.astype('f4'))
+            pos_f4 = pos.astype('f4')
+            uv_f4 = uvs.astype('f4')
+            if mode_id == 0:
+                solid_casters.append(np.column_stack((pos_f4, uv_f4)))
+                caster_positions.append(pos_f4)
+            elif mode_id == 1:
+                if mat.base_texture is None:
+                    if eff_alpha >= eff_cutoff:
+                        solid_casters.append(np.column_stack((pos_f4, uv_f4)))
+                        caster_positions.append(pos_f4)
+                elif eff_alpha > 0.0:
+                    masked_casters.append((np.column_stack((pos_f4, uv_f4)), mat.base_texture, eff_alpha, eff_cutoff))
+                    caster_positions.append(pos_f4)
+            else:
+                # BLEND casters only cast shadow where effective alpha >= 0.75 so translucent glass transmits light
+                if mat.base_texture is None:
+                    if eff_alpha >= 0.75:
+                        solid_casters.append(np.column_stack((pos_f4, uv_f4)))
+                        caster_positions.append(pos_f4)
+                elif eff_alpha > 0.0:
+                    masked_casters.append((np.column_stack((pos_f4, uv_f4)), mat.base_texture, eff_alpha, 0.75))
+                    caster_positions.append(pos_f4)
 
     if current_chunks:
-        batches.append((np.concatenate(current_chunks), current_key))
-    return batches, (np.concatenate(casters) if casters else None)
+        opaque_batches.append((np.concatenate(current_chunks), current_key))
+    solid_arr = np.concatenate(solid_casters) if solid_casters else None
+    all_caster_pos = np.concatenate(caster_positions) if caster_positions else None
+    return opaque_batches, blend_items, solid_arr, masked_casters, all_caster_pos
 
 
 def _geometry(scene):
-    batches, casters = _geometry_batches(scene)
-    vertices = np.concatenate([b[0] for b in batches]) if batches else None
-    return vertices, casters
+    opaque_batches, blend_items, _, _, all_caster_pos = _geometry_batches(scene)
+    parts = [b[0] for b in opaque_batches] + [b[0] for b in blend_items]
+    vertices = np.concatenate(parts) if parts else None
+    return vertices, all_caster_pos
 
 
 def _sun_matrix(positions, direction):
@@ -249,8 +293,8 @@ class Renderer:
             raise ValueError("horizon, zenith and fill_color components must be nonnegative")
         vp = camera.matrix(self.width / self.height)
         direction = unit(scene.sun.direction, "sun direction")
-        batches, casters = _geometry_batches(scene)
-        light = _sun_matrix(casters, direction)
+        opaque_batches, blend_items, solid_casters, masked_casters, all_caster_pos = _geometry_batches(scene)
+        light = _sun_matrix(all_caster_pos, direction)
         ctx = self.ctx
         max_tex = int(ctx.info["GL_MAX_TEXTURE_SIZE"])
         with ExitStack() as temporary:
@@ -281,22 +325,41 @@ class Renderer:
             self.shadow_target.use()
             self.shadow_target.clear(depth=1)
             ctx.enable_only(gl.DEPTH_TEST)
-            if shadows and casters is not None:
-                buf = own(ctx.buffer(casters.tobytes()))
-                depth_vao = own(ctx.vertex_array(self.depth, [(buf, "3f", "point")]))
+            ctx.depth_mask = True
+            if shadows and all_caster_pos is not None:
                 _matrix(self.depth, "sun_matrix", light)
-                depth_vao.render()
+                if "base_color_map" in self.depth:
+                    self.depth["base_color_map"].value = 3
+                if solid_casters is not None:
+                    if "mask_mode" in self.depth:
+                        self.depth["mask_mode"].value = 0
+                    buf = own(ctx.buffer(solid_casters.tobytes()))
+                    depth_vao = own(ctx.vertex_array(self.depth, [(buf, "3f 2f", "point", "uv")]))
+                    depth_vao.render()
+                for m_verts, m_tex, m_alpha, m_cutoff in masked_casters:
+                    get_gl_texture(m_tex).use(3)
+                    if "mask_mode" in self.depth:
+                        self.depth["mask_mode"].value = 1
+                    if "has_base_tex" in self.depth:
+                        self.depth["has_base_tex"].value = int(m_tex is not None)
+                    if "base_alpha" in self.depth:
+                        self.depth["base_alpha"].value = m_alpha
+                    if "alpha_cutoff" in self.depth:
+                        self.depth["alpha_cutoff"].value = m_cutoff
+                    mbuf = own(ctx.buffer(m_verts.tobytes()))
+                    mvao = own(ctx.vertex_array(self.depth, [(mbuf, "3f 2f", "point", "uv")]))
+                    mvao.render()
+
             program = self.surface
-            draw_calls = []
-            for vertices, tex_key in batches:
-                buf = own(ctx.buffer(vertices.tobytes()))
-                vao = own(ctx.vertex_array(program, [(buf, _VERTEX_FORMAT, *_VERTEX_ATTRS)]))
-                base_tm, mr_tm, norm_tm, em_tm, norm_scale = tex_key
+
+            def _bind_state(tex_key):
+                base_tm, mr_tm, norm_tm, em_tm, occ_tm, norm_scale, occ_strength, mode_id, eff_alpha, eff_cutoff = tex_key
                 gl_texs = (
                     get_gl_texture(base_tm),
                     get_gl_texture(mr_tm),
                     get_gl_texture(norm_tm),
                     get_gl_texture(em_tm),
+                    get_gl_texture(occ_tm),
                 )
                 flags = (
                     int(base_tm is not None),
@@ -304,7 +367,18 @@ class Renderer:
                     int(norm_tm is not None),
                     int(em_tm is not None),
                 )
-                draw_calls.append((vao, gl_texs, flags, norm_scale))
+                has_occ = int(occ_tm is not None)
+                return gl_texs, flags, has_occ, norm_scale, occ_strength, mode_id, eff_alpha, eff_cutoff
+
+            opaque_calls = []
+            for vertices, tex_key in opaque_batches:
+                buf = own(ctx.buffer(vertices.tobytes()))
+                vao = own(ctx.vertex_array(program, [(buf, _VERTEX_FORMAT, *_VERTEX_ATTRS)]))
+                opaque_calls.append((vao, *_bind_state(tex_key)))
+
+            prepared_blends = []
+            for vertices, tex_key, centroid in blend_items:
+                prepared_blends.append((vertices, centroid, _bind_state(tex_key)))
 
             reflection = scene.reflection_z is not None
             plane = float(scene.reflection_z) if reflection else 0.0
@@ -314,13 +388,13 @@ class Renderer:
             for name, value in (("light_dir", direction), ("light_color", scene.sun.color), ("horizon", horizon), ("fill_color", fill_color)):
                 program[name].value = tuple(value)
             for name, value in (("power", scene.sun.power), ("ambient", scene.ambient), ("fog_density", scene.fog),
-                                ("shadows_on", bool(shadows and casters is not None)), ("shadow_map", 0),
+                                ("shadows_on", bool(shadows and all_caster_pos is not None)), ("shadow_map", 0),
                                 ("mirror_map", 1), ("mirror_enabled", reflection), ("surface_time", scene.surface_time),
                                 ("plane_z", plane), ("viewport_px", (self.width, self.height)),
                                 ("pbr_enabled", bool(scene.pbr)), ("exposure", float(scene.exposure)),
                                 ("fill_power", float(scene.fill_power)),
                                 ("base_color_map", 3), ("metallic_roughness_map", 4),
-                                ("normal_map", 5), ("emissive_map", 6)):
+                                ("normal_map", 5), ("emissive_map", 6), ("occlusion_map", 7)):
                 if name in program:
                     program[name].value = value
             self.shadow.use(0)
@@ -330,6 +404,28 @@ class Renderer:
             self.white_texture.use(4)
             self.white_texture.use(5)
             self.white_texture.use(6)
+            self.white_texture.use(7)
+
+            def _apply_call_uniforms(gl_texs, flags, has_occ, norm_scale, occ_strength, mode_id, eff_alpha, eff_cutoff):
+                gl_texs[0].use(3)
+                gl_texs[1].use(4)
+                gl_texs[2].use(5)
+                gl_texs[3].use(6)
+                gl_texs[4].use(7)
+                if "tex_flags" in program:
+                    program["tex_flags"].value = flags
+                if "has_occlusion_map" in program:
+                    program["has_occlusion_map"].value = has_occ
+                if "normal_scale" in program:
+                    program["normal_scale"].value = norm_scale
+                if "occlusion_strength" in program:
+                    program["occlusion_strength"].value = occ_strength
+                if "alpha_mode" in program:
+                    program["alpha_mode"].value = mode_id
+                if "base_alpha" in program:
+                    program["base_alpha"].value = eff_alpha
+                if "alpha_cutoff" in program:
+                    program["alpha_cutoff"].value = eff_cutoff
 
             def draw_view(target, matrix, eye, mirrored):
                 if not np.isfinite(matrix).all():
@@ -341,27 +437,48 @@ class Renderer:
                 if not np.isfinite(inv_camera).all():
                     raise ValueError("inverse camera matrix overflowed")
                 target.use()
+                ctx.depth_mask = True
+                ctx.disable(gl.BLEND)
                 target.clear(depth=1)
                 ctx.disable(gl.DEPTH_TEST)
                 _matrix(self.sky, "inverse_camera", inv_camera)
                 for name, value in (("eye", eye), ("light_dir", direction), ("zenith", zenith), ("horizon", horizon)):
                     self.sky[name].value = tuple(value)
                 self.background.render(vertices=3)
-                if draw_calls:
+                if opaque_calls or prepared_blends:
                     ctx.enable(gl.DEPTH_TEST)
                     _matrix(program, "camera_matrix", matrix)
                     program["eye"].value = tuple(eye)
                     program["mirror_pass"].value = mirrored
-                    for vao, gl_texs, flags, norm_scale in draw_calls:
-                        gl_texs[0].use(3)
-                        gl_texs[1].use(4)
-                        gl_texs[2].use(5)
-                        gl_texs[3].use(6)
-                        if "tex_flags" in program:
-                            program["tex_flags"].value = flags
-                        if "normal_scale" in program:
-                            program["normal_scale"].value = norm_scale
+                    for vao, *state in opaque_calls:
+                        _apply_call_uniforms(*state)
                         vao.render()
+                    if prepared_blends:
+                        eye_arr = np.asarray(eye, dtype='f8')
+                        ordered_blends = sorted(
+                            prepared_blends,
+                            key=lambda entry: -float(np.sum((entry[1] - eye_arr) ** 2)),
+                        )
+                        ctx.enable(gl.BLEND)
+                        ctx.blend_func = (gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA, gl.ONE, gl.ONE_MINUS_SRC_ALPHA)
+                        ctx.depth_mask = False
+                        try:
+                            for vertices, _, state in ordered_blends:
+                                n_tris = len(vertices) // 3
+                                if 1 < n_tris <= _MAX_SORTED_BLEND_TRIS:
+                                    tris = vertices.reshape(n_tris, 3, -1)
+                                    tri_cent = tris[:, :, :3].mean(axis=1).astype('f8')
+                                    d2 = np.sum((tri_cent - eye_arr) ** 2, axis=1)
+                                    draw_verts = tris[np.argsort(-d2, kind="stable")].reshape(len(vertices), -1)
+                                else:
+                                    draw_verts = vertices
+                                bbuf = own(ctx.buffer(np.ascontiguousarray(draw_verts).tobytes()))
+                                bvao = own(ctx.vertex_array(program, [(bbuf, _VERTEX_FORMAT, *_VERTEX_ATTRS)]))
+                                _apply_call_uniforms(*state)
+                                bvao.render()
+                        finally:
+                            ctx.depth_mask = True
+                            ctx.disable(gl.BLEND)
 
             self.fallback_texture.use(1)
             if reflection:
