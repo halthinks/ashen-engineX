@@ -85,35 +85,45 @@ class Camera:
     fov: float = 45
     near: float = 0.08
     far: float = 250
+    roll: float = 0.0
 
     @classmethod
-    def look_at(cls, eye, target, fov=45, near=0.08, far=250):
-        return cls(tuple(eye), tuple(target), fov, near, far)
+    def look_at(cls, eye, target, fov=45, near=0.08, far=250, roll=0.0):
+        return cls(tuple(eye), tuple(target), fov, near, far, roll)
 
     @classmethod
-    def orbit(cls, target, radius, azimuth, elevation, fov=45):
+    def orbit(cls, target, radius, azimuth, elevation, fov=45, roll=0.0):
         if not math.isfinite(radius) or radius <= 0:
             raise ValueError("orbit radius must be positive")
         a, e = np.radians([azimuth, elevation])
         offset = radius * np.array([np.cos(a)*np.cos(e), np.sin(a)*np.cos(e), np.sin(e)])
-        return cls.look_at(vector(target, "target") + offset, target, fov)
+        return cls.look_at(vector(target, "target") + offset, target, fov, roll=roll)
 
     def matrix(self, aspect):
         if not 0 < self.near < self.far or not 1 < self.fov < 175 or not np.isfinite(self.far):
             raise ValueError("camera needs 0 < near < far and a vertical FOV in (1,175)")
-        view = view_matrix(self.eye, self.target)
+        if not math.isfinite(self.roll):
+            raise ValueError("camera roll must be finite")
+        view = view_matrix(self.eye, self.target, self.roll)
         focal = 1 / np.tan(np.radians(self.fov) / 2)
         n, f = self.near, self.far
         proj = np.array([[focal/aspect,0,0,0],[0,focal,0,0],[0,0,-(f+n)/(f-n),-2*f*n/(f-n)],[0,0,-1,0]])
         return proj @ view
 
 
-def view_matrix(eye, target):
+def view_matrix(eye, target, roll=0.0):
+    if not math.isfinite(roll):
+        raise ValueError("camera roll must be finite")
     eye = vector(eye, "eye")
     ahead = unit(vector(target, "target") - eye, "view direction")
-    up = (0, 1, 0) if abs(ahead[2]) > 0.999 else (0, 0, 1)
-    right = unit(np.cross(ahead, up), "camera right")
-    axes = np.array([right, np.cross(right, ahead), -ahead])
+    up_ref = (0, 1, 0) if abs(ahead[2]) > 0.999 else (0, 0, 1)
+    right = unit(np.cross(ahead, up_ref), "camera right")
+    cam_up = np.cross(right, ahead)
+    if roll:
+        angle = np.radians(float(roll))
+        c, s = float(np.cos(angle)), float(np.sin(angle))
+        right, cam_up = c * right - s * cam_up, s * right + c * cam_up
+    axes = np.array([right, cam_up, -ahead])
     result = np.eye(4)
     result[:3,:3], result[:3,3] = axes, -axes @ eye
     return result

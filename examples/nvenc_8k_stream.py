@@ -352,26 +352,38 @@ def build_procedural_corridor() -> np.ndarray:
 
 
 def build_ffmpeg_cmd(width: int, height: int, fps: int, codec: str, bitrate: str, out_path: str) -> List[str]:
+    vf = (
+        "vflip,"
+        "scale=in_range=pc:out_color_matrix=bt709:out_range=tv:flags=accurate_rnd+full_chroma_int,"
+        "setparams=range=tv:colorspace=bt709:color_primaries=bt709:color_trc=bt709,"
+        "format=yuv420p"
+    )
+    color_tags = [
+        "-colorspace", "bt709",
+        "-color_primaries", "bt709",
+        "-color_trc", "bt709",
+        "-color_range", "tv",
+    ]
     base = [
         "ffmpeg", "-y", "-hide_banner", "-loglevel", "warning",
         "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{width}x{height}", "-r", str(fps),
-        "-i", "pipe:0", "-vf", "vflip",
+        "-i", "pipe:0", "-vf", vf,
     ]
     if codec == "hevc_nvenc":
         return base + [
             "-c:v", "hevc_nvenc", "-preset", "p4", "-rc", "vbr", "-cq", "19",
-            "-b:v", bitrate, "-pix_fmt", "yuv420p", "-tag:v", "hvc1", "-movflags", "+faststart",
+            "-b:v", bitrate, *color_tags, "-tag:v", "hvc1", "-movflags", "+faststart",
             out_path,
         ]
     if codec == "h264_nvenc":
         return base + [
             "-c:v", "h264_nvenc", "-preset", "p4", "-rc", "vbr", "-cq", "19",
-            "-b:v", bitrate, "-pix_fmt", "yuv420p", "-movflags", "+faststart",
+            "-b:v", bitrate, *color_tags, "-movflags", "+faststart",
             out_path,
         ]
     return base + [
-        "-c:v", "libx264", "-preset", "medium", "-crf", "18",
-        "-pix_fmt", "yuv420p", "-movflags", "+faststart",
+        "-c:v", "libx264", "-profile:v", "high", "-preset", "medium", "-crf", "18",
+        *color_tags, "-movflags", "+faststart",
         out_path,
     ]
 

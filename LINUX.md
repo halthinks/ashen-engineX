@@ -103,3 +103,10 @@ python3 -m unittest discover -s "Ashen Core/tests" -v
 python3 "Ashen Core/test_ordered.py"
 python3 "Ashen Core/test_first_shot.py"
 ```
+
+## Color Accuracy (BT.709 & FFmpeg 8) and Camera Motion Controls
+
+- **BT.709 Frame & Container Tagging**: Both `encode_mp4()` (`ashen encode`, `ashen sequence --mp4`) and `examples/nvenc_8k_stream.py` explicitly convert full-range sRGB frames to broadcast Rec.709 (`scale=in_range=pc:out_color_matrix=bt709:out_range=tv:flags=accurate_rnd+full_chroma_int`) and stamp frame-level metadata via `setparams=range=tv:colorspace=bt709:color_primaries=bt709:color_trc=bt709` alongside MP4 stream tags, preventing legacy BT.601 hue shifts and preserving color tags under FFmpeg 8.
+- **X11 Display Override (`ASHEN_GL_BACKEND=x11`)**: Maps cleanly to `glcontext`'s Linux X11/GLX path when an X server (`DISPLAY`) is active.
+- **Camera Roll & Temporal Motion Blur**: `Camera.look_at(..., roll=...)` and `Camera.orbit(..., roll=...)` bank the camera in degrees around the sight line, and `render_sequence(..., subframes=1..128, shutter=0.5)` (`ashen sequence --subframes 24 --shutter 0.5`) accumulates subframes in linear light.
+- **`ashen doctor` NVIDIA EGL Hint**: Automatically alerts when `nvidia-smi` or `/dev/nvidia0` is present on Linux while OpenGL fell back to software `llvmpipe` due to a missing `/usr/share/glvnd/egl_vendor.d/10_nvidia.json` vendor file.

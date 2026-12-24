@@ -2,10 +2,10 @@
 
 General-purpose cross-platform and PBR release built on Ashen Core 0.1.0rc6:
 
-- **Headless Linux & Python 3.10+ Support**: Automatic OpenGL 3.3 `egl` -> `x11` -> `osmesa` backend selection, multi-GPU `--device-index` / `ASHEN_GL_DEVICE_INDEX` support, and Colab/container NVIDIA EGL ICD auto-registration (`scripts/setup_linux.sh`).
-- **Cook-Torrance GGX PBR Pipeline**: Optional `Scene(pbr=True, exposure=..., fill_color=..., fill_power=...)` mode with GGX microfacet specular, Smith-Schlick masking, `Material(clearcoat=..., emissive=..., emissive_strength=...)`, studio softbox IBL, procedural grain micro-normals, and ACES filmic tone mapping (`pbr=False` preserves full 0.1.0rc6 backward compatibility).
+- **Headless Linux & Python 3.10+ Support**: Automatic OpenGL 3.3 `egl` -> `x11` -> `osmesa` backend selection (including `glcontext`-compatible `ASHEN_GL_BACKEND=x11` / `--backend x11`), multi-GPU `--device-index` / `ASHEN_GL_DEVICE_INDEX` support, `ashen doctor` NVIDIA-vs-`llvmpipe` diagnostic hints, and Colab/container NVIDIA EGL ICD auto-registration (`scripts/setup_linux.sh`).
+- **Cook-Torrance GGX PBR Pipeline, Camera Roll & Motion Blur**: Optional `Scene(pbr=True, exposure=..., fill_color=..., fill_power=...)` mode with GGX microfacet specular, Smith-Schlick masking, `Material(clearcoat=..., emissive=..., emissive_strength=...)`, studio softbox IBL, procedural grain micro-normals, ACES filmic tone mapping (`pbr=False` preserves full 0.1.0rc6 backward compatibility), `Camera(..., roll=...)` banking, and linear-light temporal motion blur (`render_sequence(..., subframes=1..128, shutter=...)` / `ashen sequence --subframes`).
 - **Native 3D Mesh Loaders**: `load_obj`, `load_stl` (binary & ASCII), and `load_glb` (binary glTF 2.0 with node hierarchy transforms and PBR/clearcoat/emissive material extraction) plus `Scene.add_asset()`.
-- **Direct Video Export & 8K Streaming Examples**: `encode_mp4()`, `ashen sequence --mp4`, `ashen encode`, `examples/pbr_studio_demo.py`, and `examples/nvenc_8k_stream.py`.
+- **BT.709 / FFmpeg 8 Video Export & 8K Streaming Examples**: `encode_mp4()`, `ashen sequence --mp4`, `ashen encode`, `examples/pbr_studio_demo.py`, and `examples/nvenc_8k_stream.py` with accurate Rec.709 (`bt709`) color-matrix conversion and frame-level `setparams` tagging across FFmpeg 5–8.
 
 # Ashen Core 0.1.0rc6
 

@@ -1,10 +1,12 @@
 # Modified in 2026 by halthinks (ashen-engineX 0.2.0) from Ashen Core 0.1.0rc6:
-# added --version, --backend, --device-index, sequence --mp4/--crf, and encode subcommand.
+# added --version, --backend, --device-index, NVIDIA EGL diagnostic hints, sequence --subframes/--mp4/--crf, and encode subcommand.
 """Console entry point for the installed renderer."""
 import argparse
 import json
 import math
+import os
 from pathlib import Path
+import shutil
 import sys
 
 import moderngl
@@ -12,6 +14,33 @@ import numpy as np
 
 from . import __version__, Camera, Renderer, Sun, encode_mp4, render_sequence, save_png
 from .examples import SCENES
+
+_SOFTWARE_RENDERERS = ("llvmpipe", "softpipe", "swrast", "lavapipe", "swiftshader")
+_NVIDIA_EGL_VENDOR_JSON = "/usr/share/glvnd/egl_vendor.d/10_nvidia.json"
+
+
+def _nvidia_egl_hint(device: dict, backend: str, *, platform: str | None = None) -> str | None:
+    plat = sys.platform if platform is None else platform
+    if not plat.startswith("linux"):
+        return None
+    raw_renderer = str(device.get("GL_RENDERER") or device.get("renderer") or "")
+    renderer_name = raw_renderer.lower()
+    if not any(sw in renderer_name for sw in _SOFTWARE_RENDERERS):
+        return None
+    has_nvidia = bool(shutil.which("nvidia-smi") or os.path.exists("/dev/nvidia0"))
+    if not has_nvidia:
+        return None
+    label = raw_renderer or "llvmpipe"
+    if not os.path.exists(_NVIDIA_EGL_VENDOR_JSON):
+        return (
+            f"NVIDIA GPU detected on host, but OpenGL ({backend}) fell back to software "
+            f"({label}) because {_NVIDIA_EGL_VENDOR_JSON} is missing. "
+            "Run `sudo bash scripts/setup_linux.sh` to register libEGL_nvidia.so.0 with libglvnd."
+        )
+    return (
+        f"NVIDIA GPU detected on host, but OpenGL ({backend}) selected software "
+        f"({label}). Check `--backend egl --device-index 0` and container GPU mounts."
+    )
 
 
 def _add_gl_args(cmd):
@@ -41,6 +70,8 @@ def main(argv=None):
             cmd.add_argument("--frames", type=int, required=True)
             cmd.add_argument("--fps", type=float, default=24)
             cmd.add_argument("--start", type=int, default=0)
+            cmd.add_argument("--subframes", type=int, default=1, help="temporal motion-blur subframes per frame (1..128)")
+            cmd.add_argument("--shutter", type=float, default=0.5, help="shutter fraction in (0, 1] when --subframes > 1")
             cmd.add_argument("--mp4", type=Path, default=None, help="optional H.264 MP4 output path via ffmpeg")
             cmd.add_argument("--crf", type=int, default=17, help="ffmpeg x264 CRF quality (lower is sharper)")
 
@@ -76,7 +107,7 @@ def main(argv=None):
                 control = r.render(world, cam, shadows=False)
                 changed = int(np.any(rgb != control, axis=2).sum())
                 passed = bool(np.ptp(rgb) > 32 and changed > 8)
-                print(json.dumps(dict(
+                report = dict(
                     device=r.device,
                     backend=r.backend,
                     platform=sys.platform,
@@ -84,7 +115,11 @@ def main(argv=None):
                     height=96,
                     shadow_changed_pixels=changed,
                     passed=passed,
-                )))
+                )
+                hint = _nvidia_egl_hint(r.device, r.backend)
+                if hint is not None:
+                    report["hint"] = hint
+                print(json.dumps(report))
                 return 0 if passed else 1
 
         def frame(t):
@@ -104,7 +139,16 @@ def main(argv=None):
                 scene, camera = frame(args.time)
                 save_png(args.output, renderer.render(scene, camera))
             else:
-                render_sequence(renderer, frame, args.output, args.frames, args.fps, args.start)
+                render_sequence(
+                    renderer,
+                    frame,
+                    args.output,
+                    args.frames,
+                    args.fps,
+                    args.start,
+                    subframes=args.subframes,
+                    shutter=args.shutter,
+                )
                 if args.mp4 is not None:
                     encode_mp4(args.output, args.mp4, fps=args.fps, start=args.start, count=args.frames, crf=args.crf)
         return 0
