@@ -1,7 +1,7 @@
 # Modified in 2026 by halthinks (ashen-engineX 0.2.0) from Ashen Core 0.1.0rc6:
-# bumped version to 0.2.0 and relaxed Python/setuptools compatibility for Linux & Python 3.10+.
+# bumped version to 0.2.0 and added bounded Python 3.10+ / setuptools compatibility ranges.
 [build-system]
-requires = ["setuptools>=68.0"]
+requires = ["setuptools>=68.0,<86"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -11,7 +11,7 @@ license = {text = "Apache-2.0 AND CC-BY-4.0"}
 description = "A programmable offscreen OpenGL 3.3 PBR renderer for cinematic procedural and 3D mesh scenes"
 readme = "README.md"
 requires-python = ">=3.10"
-dependencies = ["numpy>=1.24", "moderngl>=5.8", "glcontext>=2.5", "Pillow>=10.0"]
+dependencies = ["numpy>=1.24,<3", "moderngl>=5.8,<6", "glcontext>=2.5,<4", "Pillow>=10.0,<14"]
 
 [project.scripts]
 ashen = "ashen_core.cli:main"
@@ -23,4 +23,4 @@ license-files = ["LICENSE.txt", "CC-BY-4.0.txt", "NOTICE", "NOTICES.md"]
 where = ["src"]
 
 [tool.setuptools.package-data]
-ashen_core = ["shaders/*.vert", "shaders/*.frag", "docs/*.md", "docs/*.lock", "docs/*.txt", "docs/NOTICE", "docs/pictures/*.jpg"]
+ashen_core = ["shaders/*.vert", "shaders/*.frag", "docs/*", "docs/pictures/*.jpg"]

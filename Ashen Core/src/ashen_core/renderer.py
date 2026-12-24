@@ -1,5 +1,5 @@
 # Modified in 2026 by halthinks (ashen-engineX 0.2.0) from Ashen Core 0.1.0rc6:
-# added headless Linux EGL/X11/OSMesa context selection, device_index, and PBR/clearcoat/emissive vertex & uniform bindings.
+# added headless Linux EGL/X11/OSMesa context selection, device_index, PBR/clearcoat/emissive bindings, and matrix/lifecycle hardening.
 """Offscreen OpenGL pipeline. All targets belong to one Renderer."""
 from contextlib import ExitStack
 from importlib.resources import files
@@ -12,6 +12,12 @@ import numpy as np
 
 from .scene import Camera, Scene, unit, vector, view_matrix
 
+_VALID_BACKENDS = frozenset({"auto", "default", "egl", "x11", "osmesa", "wgl", "cgl", "headless"})
+
+
+def _is_strict_pos_int(x) -> bool:
+    return isinstance(x, int) and not isinstance(x, bool) and x > 0
+
 
 def _parse_device_index(device_index):
     if device_index is None:
@@ -19,6 +25,8 @@ def _parse_device_index(device_index):
         if raw is None or raw == "":
             return None
         device_index = raw
+    if isinstance(device_index, bool):
+        raise ValueError(f"invalid device_index: {device_index!r}")
     try:
         idx = int(device_index)
     except (TypeError, ValueError) as exc:
@@ -31,6 +39,8 @@ def _parse_device_index(device_index):
 def _create_context(require=330, backend=None, device_index=None):
     """Create a standalone ModernGL context across Linux (headless EGL/OSMesa/X11), Windows, and macOS."""
     requested = (backend or os.environ.get("ASHEN_GL_BACKEND") or "").strip().lower()
+    if requested and requested not in _VALID_BACKENDS:
+        raise ValueError(f"unsupported GL backend {requested!r}; expected one of {sorted(_VALID_BACKENDS)}")
     idx = _parse_device_index(device_index)
 
     def _try(name):
@@ -79,9 +89,23 @@ def _matrix(program, name, value):
 def _geometry(scene):
     chunks, casters = [], []
     for item in scene.objects:
-        pos = item.mesh.positions @ item.transform.T + item.position
-        normals = item.mesh.normals @ np.linalg.inv(item.transform)
-        normals /= np.linalg.norm(normals, axis=1, keepdims=True)
+        transform = np.asarray(item.transform, dtype=float)
+        if transform.shape != (3, 3) or not np.isfinite(transform).all():
+            raise ValueError("instance transform must be a finite 3×3 matrix")
+        try:
+            inv_transform = np.linalg.inv(transform)
+        except np.linalg.LinAlgError as exc:
+            raise ValueError("instance transform must be invertible") from exc
+        if not np.isfinite(inv_transform).all():
+            raise ValueError("instance transform inverse overflowed")
+        pos = item.mesh.positions @ transform.T + item.position
+        if not np.isfinite(pos).all():
+            raise ValueError("transformed mesh positions overflowed")
+        normals = item.mesh.normals.astype(float) @ inv_transform
+        norms = np.linalg.norm(normals, axis=1, keepdims=True)
+        if not np.isfinite(norms).all() or np.any(norms < 1e-12):
+            raise ValueError("transformed mesh normals must be finite and nonzero")
+        normals = normals / norms
         mat = item.material
         attrs = np.r_[
             mat.linear_rgb(),
@@ -101,29 +125,38 @@ def _geometry(scene):
 def _sun_matrix(positions, direction):
     if positions is None:
         return np.eye(4)
-    low, high = positions.min(axis=0), positions.max(axis=0)
+    pos64 = np.asarray(positions, dtype=float)
+    if not np.isfinite(pos64).all():
+        raise ValueError("shadow caster positions must be finite")
+    low, high = pos64.min(axis=0), pos64.max(axis=0)
     centre = (low + high) / 2
     span = max(float(np.linalg.norm(high - low)), 1.0)
     view = view_matrix(centre + direction * (span + 1), centre)
     corners = np.array(list(product(*zip(low, high))))
     light_space = corners @ view[:3, :3].T + view[:3, 3]
     lower, upper = light_space.min(0), light_space.max(0)
-    pad = max(.12, span * .025)
-    lower -= pad
-    upper += pad
+    pad = np.maximum(np.maximum(0.12, span * 0.025), np.abs(centre) * 1e-6)
+    lower = lower - pad
+    upper = upper + pad
+    extent = np.maximum(upper - lower, 1e-3)
     proj = np.eye(4)
-    proj[0, 0], proj[1, 1], proj[2, 2] = np.array([2., 2., -2.]) / (upper - lower)
-    proj[:3, 3] = -(upper + lower) / (upper - lower) * np.array([1, 1, -1])
-    return proj @ view
+    proj[0, 0], proj[1, 1], proj[2, 2] = np.array([2., 2., -2.]) / extent
+    proj[:3, 3] = -(upper + lower) / extent * np.array([1, 1, -1])
+    out = proj @ view
+    return out if np.isfinite(out).all() else np.eye(4)
 
 
 class Renderer:
     def __init__(self, width=1280, height=720, shadow_size=1536, samples=4, *, backend=None, device_index=None):
-        if not all(isinstance(x, int) and x > 0 for x in (width, height, shadow_size)) or samples not in (1, 2, 4):
+        if not all(_is_strict_pos_int(x) for x in (width, height, shadow_size)) or isinstance(samples, bool) or samples not in (1, 2, 4):
             raise ValueError("positive integer dimensions and samples of 1, 2 or 4 required")
         self.width, self.height = width, height
         self._resources = ExitStack()
         self.backend = None
+        self._closed = False
+        self.mirror_texture = None
+        self.mirror_depth = None
+        self.mirror_target = None
         try:
             ctx, used_backend = _create_context(require=330, backend=backend, device_index=device_index)
             self.ctx = self._keep(ctx)
@@ -150,7 +183,6 @@ class Renderer:
             self.target = self.resolved if samples == 1 else self._keep(
                 ctx.simple_framebuffer((width, height), components=4, samples=samples))
             self.fallback_texture = self._keep(ctx.texture((1, 1), 3, bytes(3)))
-            self.mirror_target = None
         except BaseException:
             self.close()
             raise
@@ -160,7 +192,9 @@ class Renderer:
         return resource
 
     def close(self):
+        self._closed = True
         self._resources.close()
+        self.mirror_target = self.mirror_texture = self.mirror_depth = None
 
     def __enter__(self):
         return self
@@ -174,10 +208,14 @@ class Renderer:
 
     def render(self, scene: Scene, camera: Camera, *, shadows=True):
         """Return top-down RGB8. Rebuild scene buffers from current instances."""
+        if self._closed:
+            raise RuntimeError("Renderer is closed")
         if not np.isfinite([scene.ambient, scene.fog, scene.exposure, scene.fill_power]).all() or min(scene.ambient, scene.fog, scene.fill_power) < 0 or scene.exposure <= 0:
             raise ValueError("ambient, fog, fill_power must be finite and nonnegative, and exposure must be positive")
         horizon, zenith = vector(scene.horizon, "horizon"), vector(scene.zenith, "zenith")
         fill_color = vector(scene.fill_color, "fill_color")
+        if (horizon < 0).any() or (zenith < 0).any() or (fill_color < 0).any():
+            raise ValueError("horizon, zenith and fill_color components must be nonnegative")
         vp = camera.matrix(self.width / self.height)
         direction = unit(scene.sun.direction, "sun direction")
         vertices, casters = _geometry(scene)
@@ -223,10 +261,18 @@ class Renderer:
             program["caster_slope_map"].value = 2
 
             def draw_view(target, matrix, eye, mirrored):
+                if not np.isfinite(matrix).all():
+                    raise ValueError("camera matrix must be finite")
+                try:
+                    inv_camera = np.linalg.inv(matrix)
+                except np.linalg.LinAlgError as exc:
+                    raise ValueError("camera matrix is singular and cannot be inverted") from exc
+                if not np.isfinite(inv_camera).all():
+                    raise ValueError("inverse camera matrix overflowed")
                 target.use()
                 target.clear(depth=1)
                 ctx.disable(gl.DEPTH_TEST)
-                _matrix(self.sky, "inverse_camera", np.linalg.inv(matrix))
+                _matrix(self.sky, "inverse_camera", inv_camera)
                 for name, value in (("eye", eye), ("light_dir", direction), ("zenith", zenith), ("horizon", horizon)):
                     self.sky[name].value = tuple(value)
                 self.background.render(vertices=3)
@@ -241,10 +287,23 @@ class Renderer:
             if reflection:
                 if self.mirror_target is None:
                     size = (max(1, self.width // 2), max(1, self.height // 2))
-                    self.mirror_texture = self._keep(ctx.texture(size, 3))
-                    self.mirror_texture.repeat_x = self.mirror_texture.repeat_y = False
-                    depth_buffer = self._keep(ctx.depth_renderbuffer(size))
-                    self.mirror_target = self._keep(ctx.framebuffer([self.mirror_texture], depth_buffer))
+                    tex = ctx.texture(size, 3)
+                    depth_buf = None
+                    fbo = None
+                    try:
+                        tex.repeat_x = tex.repeat_y = False
+                        depth_buf = ctx.depth_renderbuffer(size)
+                        fbo = ctx.framebuffer([tex], depth_buf)
+                    except BaseException:
+                        if fbo is not None:
+                            fbo.release()
+                        if depth_buf is not None:
+                            depth_buf.release()
+                        tex.release()
+                        raise
+                    self.mirror_texture = self._keep(tex)
+                    self.mirror_depth = self._keep(depth_buf)
+                    self.mirror_target = self._keep(fbo)
                 mirror = np.diag([1., 1., -1., 1.])
                 mirror[2, 3] = 2 * plane
                 reflected_eye = np.array(camera.eye, dtype=float)

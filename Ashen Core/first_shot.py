@@ -14,14 +14,30 @@ import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parent
-EXPECTED = "3dfd56d7eee88b0ada76596c171dba667cdea017634f8fc163e2ce199610d4b3"
+EXPECTED = "6079dd02184acbfc43000fdf688bffa21f875dd29cc4ac5b7c6ef595b9a3e121"
+
+
+_ALLOWED_EGG_INFO_FILES = frozenset({
+    "PKG-INFO", "SOURCES.txt", "dependency_links.txt",
+    "entry_points.txt", "not-zip-safe", "requires.txt", "top_level.txt",
+})
 
 
 def _is_reparse_point(path):
-    return bool(getattr(path.lstat(), "st_file_attributes", 0) & 1024)
+    st = path.lstat()
+    return path.is_symlink() or bool(getattr(st, "st_file_attributes", 0) & 1024)
+
+
+def _is_benign_build_cache(rel_parts):
+    if len(rel_parts) >= 2 and rel_parts[-2] == "__pycache__" and rel_parts[-1].endswith(".pyc"):
+        return "__pycache__" not in rel_parts[:-2]
+    if len(rel_parts) == 3 and rel_parts[0] == "src" and rel_parts[1] == "ashen_core.egg-info":
+        return rel_parts[2] in _ALLOWED_EGG_INFO_FILES
+    return False
 
 
 def verify(root=ROOT):
+    root = Path(root).resolve()
     raw = (root / "SOURCE.sha256").read_bytes()
     if sha256(raw).hexdigest() != EXPECTED:
         raise ValueError("Unexpected source manifest. Obtain a clean trusted checkout.")
@@ -29,20 +45,31 @@ def verify(root=ROOT):
     for line in raw.decode("ascii").splitlines():
         digest, name = line.split("  ", 1)
         path = root / name
-        if not path.is_file():
+        if not path.exists() and not path.is_symlink():
             raise ValueError("Missing source file: " + name + ". Get a fresh trusted copy.")
-        if path.resolve() != path or not path.is_relative_to(root) or name in items:
+        if _is_reparse_point(path) or not path.is_file():
+            raise ValueError("Unexpected or linked source file: " + name)
+        if path.resolve() != path or not path.resolve().is_relative_to(root) or name in items:
             raise ValueError("Unexpected source path")
         data = path.read_bytes()
         if sha256(data).hexdigest() != digest:
             raise ValueError("Changed source file: " + name + ". Get a fresh trusted copy.")
         items[name] = data
-    if root == ROOT:
-        allowed = set(items) | {"SOURCE.sha256", "first_shot.py"}
-        actual = {p.relative_to(root).as_posix() for p in root.rglob("*") if p.is_file() and "__pycache__" not in p.parts and not any(part.endswith(".egg-info") for part in p.parts)}
-        if actual != allowed or any((root / n).stat().st_nlink != 1 or (root / n).resolve() != root / n
-                                    or _is_reparse_point(root / n) for n in allowed):
+    allowed = set(items) | {"SOURCE.sha256"}
+    if root == ROOT or (root / "first_shot.py").exists() or (root / "first_shot.py").is_symlink():
+        allowed.add("first_shot.py")
+    actual = set()
+    for p in root.rglob("*"):
+        if _is_reparse_point(p):
             raise ValueError("Unexpected or linked files. Extract a new verified copy of Core.")
+        if p.is_file():
+            rel = p.relative_to(root)
+            if _is_benign_build_cache(rel.parts):
+                continue
+            actual.add(rel.as_posix())
+    if actual != allowed or any((root / n).lstat().st_nlink != 1 or (root / n).resolve() != root / n
+                                or _is_reparse_point(root / n) for n in allowed):
+        raise ValueError("Unexpected or linked files. Extract a new verified copy of Core.")
     return items
 
 
@@ -125,7 +152,11 @@ def start(out=None, wheels=None, verify_only=False, download=False, stage_only=F
         step = dict(step=label, exit=None)
         receipt["steps"].append(step)
         save()
-        child = dict(os.environ, PIP_CONFIG_FILE=os.devnull, TEMP=str(work / "temp"), TMP=str(work / "temp"))
+        allow_env = ("PATH", "SYSTEMROOT", "WINDIR", "COMSPEC", "PATHEXT", "USERPROFILE",
+                     "HOME", "LANG", "LC_ALL", "ASHEN_GL_BACKEND", "ASHEN_GL_DEVICE_INDEX",
+                     "ASHEN_FFMPEG", "EGL_PLATFORM", "DISPLAY", "LIBGL_ALWAYS_SOFTWARE", "XDG_RUNTIME_DIR")
+        child = {k: os.environ[k] for k in allow_env if k in os.environ}
+        child.update(PIP_CONFIG_FILE=os.devnull, TEMP=str(work / "temp"), TMP=str(work / "temp"))
         proc = subprocess.run([str(exe), "-I", "-B", *map(str, args)], cwd=cwd,
                               env=child, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         log = work / (label + ".log")
@@ -177,7 +208,9 @@ def start(out=None, wheels=None, verify_only=False, download=False, stage_only=F
         raise RuntimeError("Expected all tests to pass.")
     import re as _re
     _m = _re.search(r"Ran (\d+) tests in ", tests)
-    receipt["tests"] = int(_m.group(1)) if _m else 12
+    if not _m:
+        raise RuntimeError("Could not parse test count from unittest output.")
+    receipt["tests"] = int(_m.group(1))
     run("07-render", py, "shot.py", "Take 1")
     check = json.loads((work / "Take 1" / "checks.json").read_text(encoding="utf-8"))
     if check["device"] != receipt["device"] or check["distinct_frames"] != 6:

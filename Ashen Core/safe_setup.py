@@ -121,10 +121,12 @@ def read_locks(paths):
 
 
 def local_folder(folder):
-    folder = Path(folder).absolute()
+    raw = Path(folder)
+    require(not raw.is_symlink(), "Use an unlinked directory on a local disk.")
+    folder = raw.absolute()
     if sys.platform == "win32":
         import ctypes
-        require(folder.drive and not folder.drive.startswith("\\") and
+        require(folder.drive and not folder.drive.startswith("\\\\") and
                 ctypes.windll.kernel32.GetDriveTypeW(str(folder.anchor)) in (2, 3)
                 and folder.resolve() == folder and folder.is_dir()
                 and not folder.lstat().st_file_attributes & 1024,
@@ -153,10 +155,19 @@ def prepare(work, python, locks, wheels, download, stage_only=False):
     require(bool(wheels) != download and not (stage_only and not download),
             "Select a verified local set or an explicitly approved download.")
     if sys.platform.startswith("linux"):
+        require(not stage_only, "--stage-only is only used with the Windows binary locks.")
+        validated = None
+        if wheels is not None:
+            validated = local_folder(wheels)
+            entries = list(validated.iterdir())
+            require(bool(entries), "Wheelhouse directory is empty.")
+            for p in entries:
+                require(plain(p) and p.suffix == ".whl", "Only verified local wheels may be present.")
+            info["local_wheels"] = {p.name: sha(p) for p in sorted(entries)}
         info["mode"] = "download" if download else "local"
         record = work / "package-checks.json"
         record.write_text(json.dumps(info, indent=2), encoding="utf-8")
-        return (Path(wheels) if wheels else None), (lambda: None)
+        return validated, (lambda: None)
     table = read_locks(locks)
     info["project_seed"] = check_project(python, seed_wheel, info["bootstrap"])
     info["mode"] = "download" if download else "local"

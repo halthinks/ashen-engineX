@@ -42,10 +42,13 @@ class Mesh:
     normals: np.ndarray
 
     def __post_init__(self):
-        p, n = (np.asarray(data, dtype='f4') for data in (self.positions, self.normals))
+        p, n = (np.array(data, dtype='f4', copy=True) for data in (self.positions, self.normals))
         if p.ndim != 2 or p.shape[1] != 3 or len(p) == 0 or len(p) % 3 or p.shape != n.shape:
             raise ValueError("Mesh needs N×3 positions and normals with N divisible by three")
-        if not np.isfinite(p).all() or not np.isfinite(n).all() or np.any(np.linalg.norm(n, axis=1) < 1e-8):
+        if not np.isfinite(p).all() or not np.isfinite(n).all():
+            raise ValueError("Mesh vertices and normals must be finite")
+        lengths = np.linalg.norm(n.astype('f8'), axis=1)
+        if not np.isfinite(lengths).all() or np.any(lengths < 1e-8):
             raise ValueError("Mesh vertices and normals must be finite with nonzero normals")
         self.positions, self.normals = p, n
 
@@ -100,9 +103,11 @@ class Camera:
         return cls.look_at(vector(target, "target") + offset, target, fov, roll=roll)
 
     def matrix(self, aspect):
+        if not (isinstance(aspect, (int, float)) and not isinstance(aspect, bool) and math.isfinite(aspect) and aspect > 0):
+            raise ValueError("camera aspect must be finite and positive")
         if not 0 < self.near < self.far or not 1 < self.fov < 175 or not np.isfinite(self.far):
             raise ValueError("camera needs 0 < near < far and a vertical FOV in (1,175)")
-        if not math.isfinite(self.roll):
+        if isinstance(self.roll, bool) or not isinstance(self.roll, (int, float)) or not math.isfinite(self.roll):
             raise ValueError("camera roll must be finite")
         view = view_matrix(self.eye, self.target, self.roll)
         focal = 1 / np.tan(np.radians(self.fov) / 2)
@@ -112,7 +117,7 @@ class Camera:
 
 
 def view_matrix(eye, target, roll=0.0):
-    if not math.isfinite(roll):
+    if isinstance(roll, bool) or not isinstance(roll, (int, float)) or not math.isfinite(roll):
         raise ValueError("camera roll must be finite")
     eye = vector(eye, "eye")
     ahead = unit(vector(target, "target") - eye, "view direction")

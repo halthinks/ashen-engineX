@@ -1,5 +1,7 @@
 # Meridian House · Ashen Core
 
+> **Upstream baseline note:** This guide documents the Windows x64 `0.1.0rc6` workflow. For `ashen-engineX 0.2.0` (headless Linux EGL, Python 3.10+, Cook-Torrance GGX PBR, OBJ/STL/GLB mesh loaders, and MP4 export), see the root `LINUX.md`, [API.md](API.md), and [NOTICES.md](NOTICES.md).
+
 Ashen Engine was created and directed by Nick, with AI-assisted development. Core 0.1.0rc6.
 
 Tell your assistant what you’d like to see. If you want a quick start, glide across the water towards a copper ring at sunset. The five-second film works with Core alone. With both matching downloads you can also fly through the stone arch. You can start with your own idea instead.

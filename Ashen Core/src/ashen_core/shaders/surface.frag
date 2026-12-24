@@ -25,6 +25,11 @@ out vec4 out_color;
 
 const float PI = 3.14159265359;
 
+vec3 safe_normalize(vec3 x, vec3 fallback) {
+    float len2 = dot(x, x);
+    return len2 > 1e-12 ? x * inversesqrt(len2) : fallback;
+}
+
 float grain(vec3 p) {
     vec3 cell = floor(p);
     vec3 f = fract(p);
@@ -41,11 +46,12 @@ float grain(vec3 p) {
 }
 
 float visibility() {
-    vec3 uv = light_clip.xyz / light_clip.w * 0.5 + 0.5;
+    float safe_w = abs(light_clip.w) > 1e-6 ? light_clip.w : 1.0;
+    vec3 uv = light_clip.xyz / safe_w * 0.5 + 0.5;
     // The receiver triangle is a plane in orthographic shadow coordinates.
     // Compute derivatives before branching so helper lanes remain defined.
     vec3 plane = cross(dFdx(uv), dFdy(uv));
-    if (!shadows_on || any(lessThan(uv, vec3(0))) || any(greaterThan(uv, vec3(1))))
+    if (!shadows_on || abs(light_clip.w) <= 1e-6 || any(lessThan(uv, vec3(0))) || any(greaterThan(uv, vec3(1))))
         return 1.0;
     ivec2 size = textureSize(shadow_map, 0);
     vec2 texelPosition = uv.xy * vec2(size);
@@ -113,7 +119,7 @@ vec3 sample_studio_ibl(vec3 r, float roughness, vec3 key_dir, vec3 key_col, vec3
 
     // Overhead warm key softbox strip + cool opposing studio rim strip
     float sharpness = mix(56.0, 3.0, roughness * roughness);
-    float key_box = pow(max(dot(r, normalize(key_dir + vec3(0.0, 0.0, 0.25))), 0.0), sharpness);
+    float key_box = pow(max(dot(r, safe_normalize(key_dir + vec3(0.0, 0.0, 0.25), vec3(0.0, 0.0, 1.0))), 0.0), sharpness);
     float fill_box = pow(max(dot(r, fill_dir), 0.0), sharpness * 0.65);
     float zenith_strip = pow(max(r.z, 0.0), mix(18.0, 2.0, roughness)) * smoothstep(0.15, 0.85, abs(r.x));
 
@@ -127,7 +133,7 @@ vec3 evaluate_pbr_light(vec3 n, vec3 v, vec3 l, vec3 l_radiance, vec3 base, floa
     float ndl = max(dot(n, l), 0.0);
     float ndv = max(dot(n, v), 1e-4);
     if (ndl <= 0.0) return vec3(0.0);
-    vec3 h = normalize(v + l);
+    vec3 h = safe_normalize(v + l, n);
     float ndh = max(dot(n, h), 0.0);
     float hdv = max(dot(h, v), 0.0);
 
@@ -140,7 +146,7 @@ vec3 evaluate_pbr_light(vec3 n, vec3 v, vec3 l, vec3 l_radiance, vec3 base, floa
     vec3 kd = (vec3(1.0) - f) * (1.0 - metallic);
     vec3 out_rad = (kd * base / PI + spec) * l_radiance * ndl;
 
-    // Optional clearcoat lacquer/solder-mask specular lobe
+    // Optional clearcoat specular lobe
     if (coat > 0.001) {
         float coat_r = 0.08;
         float dc = distribution_ggx(ndh, coat_r);
@@ -164,8 +170,8 @@ vec3 aces_filmic(vec3 x) {
 void main() {
     float lit = visibility();
     if (mirror_pass && (world_pos.z < plane_z + .002 || reflectivity > 0.0)) discard;
-    vec3 n = normalize(world_normal);
-    vec3 v = normalize(eye - world_pos);
+    vec3 n = safe_normalize(world_normal, vec3(0.0, 0.0, 1.0));
+    vec3 v = safe_normalize(eye - world_pos, n);
     float variation = material.z * (.55 * (grain(world_pos * 2.5) - .5) + .38 * (grain(world_pos * 18.0) - .5));
     vec3 base = max(albedo * (1.0 + variation), vec3(0.0));
 
@@ -173,10 +179,10 @@ void main() {
     if (!pbr_enabled) {
         float nl = max(dot(n, light_dir), 0.0);
         vec3 sky = mix(vec3(.50, .43, .39), vec3(.81, .94, 1.13), .5 + .5 * n.z);
-        vec3 half_angle = normalize(light_dir + v);
+        vec3 half_angle = safe_normalize(light_dir + v, n);
         float shine = pow(max(dot(n, half_angle), 0.0), mix(170.0, 5.0, material.x * material.x));
         vec3 spec = mix(vec3(.055), base, material.y) * (1.0 - .72 * material.x) * shine;
-        float rim = pow(1.0 - max(dot(n, v), 0.0), 3.0);
+        float rim = pow(clamp(1.0 - max(dot(n, v), 0.0), 0.0, 1.0), 3.0);
         vec3 radiance = ambient * sky * base + lit * power * light_color * (base * nl + spec * nl * 2.8);
         radiance += material.y * (.08 + .28 * rim) * sky * base;
         radiance += emissive_rgb;
@@ -192,7 +198,7 @@ void main() {
                 grain(p_scaled + vec3(0.0, eps, 0.0)) - g0,
                 grain(p_scaled + vec3(0.0, 0.0, eps)) - g0
             ) / eps;
-            n = normalize(n - grad * material.z * 0.035);
+            n = safe_normalize(n - grad * material.z * 0.035, n);
         }
 
         float roughness = clamp(material.x, 0.045, 0.99);
@@ -235,7 +241,7 @@ void main() {
         vec2 uv = gl_FragCoord.xy / viewport_px;
         vec2 ripple = vec2(.0018 * (w1 + w2 * .44), .0052 * (w1 + w2 * .62)) / (1.0 + .025 * d);
         vec3 reflected = texture(mirror_map, clamp(uv + ripple, vec2(.002), vec2(.998))).rgb;
-        float grazing = pow(1.0 - abs(dot(n, v)), 2.0);
+        float grazing = pow(clamp(1.0 - abs(dot(n, v)), 0.0, 1.0), 2.0);
         rgb = mix(rgb, reflected, reflectivity * (.20 + .79 * grazing));
     }
     out_color = vec4(rgb, 1.0);

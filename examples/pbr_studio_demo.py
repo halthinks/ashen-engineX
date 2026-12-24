@@ -98,6 +98,12 @@ def main() -> None:
     parser.add_argument("--fps", type=int, default=24)
     parser.add_argument("--seconds", type=float, default=6.0)
     args = parser.parse_args()
+    if args.width <= 0 or args.height <= 0:
+        parser.error("--width and --height must be positive integers")
+    if args.flight and (args.width % 2 != 0 or args.height % 2 != 0):
+        parser.error("--width and --height must be even for MP4 encoding (--flight)")
+    if args.fps <= 0 or not math.isfinite(args.seconds) or args.seconds <= 0:
+        parser.error("--fps and --seconds must be finite and positive")
 
     out_dir = Path(args.out)
     out_dir.mkdir(parents=True, exist_ok=True)
