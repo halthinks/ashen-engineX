@@ -1,14 +1,12 @@
-"""Native 3D asset & PCB mesh loaders for Ashen Core (OBJ, STL, GLB, KiCad PCB)."""
+"""Native 3D mesh loaders for Ashen Core (OBJ, STL, GLB)."""
 from __future__ import annotations
 
 import json
-import math
 from pathlib import Path
 import struct
 
 import numpy as np
 
-from .geometry import box, cylinder, triangles
 from .scene import Material, Mesh
 
 
@@ -116,7 +114,7 @@ def load_obj(path: str | Path, *, scale: float = 1.0, center: bool = False) -> M
 
 
 def load_stl(path: str | Path, *, scale: float = 1.0, center: bool = False) -> Mesh:
-    """Load a binary or ASCII .stl CAD file into an Ashen Core Mesh."""
+    """Load a binary or ASCII .stl mesh file into an Ashen Core Mesh."""
     data = Path(path).read_bytes()
     if len(data) >= 84:
         tri_count = struct.unpack_from("<I", data, 80)[0]
@@ -134,7 +132,6 @@ def load_stl(path: str | Path, *, scale: float = 1.0, center: bool = False) -> M
             pos[2::3] = raw["v2"]
             return _mesh_from_indexed(pos, None, None, scale=scale, center=center)
 
-    # ASCII STL fallback
     verts = []
     for line in data.decode("utf-8", errors="ignore").splitlines():
         parts = line.strip().split()
@@ -248,7 +245,6 @@ def load_glb(path: str | Path, *, scale: float = 1.0, center: bool = False, y_up
             emissive_strength=em_max,
         )
 
-    # Convert glTF Y-up to Ashen Core Z-up
     axis_conv = np.array([
         [1.0, 0.0, 0.0, 0.0],
         [0.0, 0.0, -1.0, 0.0],
@@ -314,215 +310,4 @@ def load_glb(path: str | Path, *, scale: float = 1.0, center: bool = False, y_up
     for pos_w, idx, nrm_w, mat in collected:
         mesh = _mesh_from_indexed(pos_w - shift, idx, nrm_w, scale=scale, center=False)
         parts.append((mesh, mat))
-    return parts
-
-
-def _parse_sexpr(text: str) -> list:
-    tokens = []
-    i, n = 0, len(text)
-    while i < n:
-        c = text[i]
-        if c.isspace():
-            i += 1
-        elif c in "()":
-            tokens.append(c)
-            i += 1
-        elif c == '"':
-            j = i + 1
-            buf = []
-            while j < n and text[j] != '"':
-                if text[j] == "\\" and j + 1 < n:
-                    buf.append(text[j + 1])
-                    j += 2
-                else:
-                    buf.append(text[j])
-                    j += 1
-            tokens.append("".join(buf))
-            i = j + 1
-        else:
-            j = i
-            while j < n and not text[j].isspace() and text[j] not in "()":
-                j += 1
-            tokens.append(text[i:j])
-            i = j
-
-    stack: list[list] = [[]]
-    for tok in tokens:
-        if tok == "(":
-            node: list = []
-            stack[-1].append(node)
-            stack.append(node)
-        elif tok == ")":
-            if len(stack) > 1:
-                stack.pop()
-        else:
-            stack[-1].append(tok)
-    return stack[0]
-
-
-def _find_child(node: list, tag: str) -> list | None:
-    for item in node[1:]:
-        if isinstance(item, list) and item and item[0] == tag:
-            return item
-    return None
-
-
-def _concat_meshes(meshes: list[Mesh]) -> Mesh | None:
-    if not meshes:
-        return None
-    pos = np.concatenate([m.positions for m in meshes], axis=0)
-    nrm = np.concatenate([m.normals for m in meshes], axis=0)
-    return Mesh(pos, nrm)
-
-
-def _offset_mesh(mesh: Mesh, dx: float, dy: float, dz: float, rot_deg: float = 0.0) -> Mesh:
-    p = mesh.positions.copy()
-    n = mesh.normals.copy()
-    if abs(rot_deg) > 1e-6:
-        rad = math.radians(rot_deg)
-        c, s = math.cos(rad), math.sin(rad)
-        rot = np.array([[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]], dtype=np.float32)
-        p = p @ rot.T
-        n = n @ rot.T
-    p[:, 0] += dx
-    p[:, 1] += dy
-    p[:, 2] += dz
-    return Mesh(p, n)
-
-
-def load_kicad_pcb(
-    path: str | Path,
-    *,
-    scale: float = 0.05,
-    board_thickness_mm: float = 1.6,
-    solder_mask: str = "#0d4a33",
-    copper_finish: str = "#ddb35c",
-) -> list[tuple[Mesh, Material]]:
-    """Parse a KiCad .kicad_pcb file into multi-material PBR (Mesh, Material) pairs."""
-    roots = _parse_sexpr(Path(path).read_text(encoding="utf-8", errors="ignore"))
-    pcb = next((r for r in roots if isinstance(r, list) and r and r[0] == "kicad_pcb"), None)
-    if pcb is None:
-        raise ValueError(f"Not a valid .kicad_pcb file: {path}")
-
-    edge_pts: list[tuple[float, float]] = []
-    segments: list[tuple[float, float, float, float, float, str]] = []
-    vias: list[tuple[float, float, float]] = []
-    pads: list[tuple[float, float, float, float, float, str]] = []
-    packages: list[tuple[float, float, float, float, float, float]] = []
-
-    for node in pcb[1:]:
-        if not isinstance(node, list) or not node:
-            continue
-        tag = node[0]
-        if tag in ("gr_rect", "gr_line"):
-            layer = _find_child(node, "layer")
-            if layer and len(layer) > 1 and layer[1] == "Edge.Cuts":
-                st = _find_child(node, "start")
-                en = _find_child(node, "end")
-                if st and en and len(st) >= 3 and len(en) >= 3:
-                    edge_pts.append((float(st[1]), float(st[2])))
-                    edge_pts.append((float(en[1]), float(en[2])))
-        elif tag == "segment":
-            st = _find_child(node, "start")
-            en = _find_child(node, "end")
-            w = _find_child(node, "width")
-            layer = _find_child(node, "layer")
-            if st and en and w:
-                lay = layer[1] if (layer and len(layer) > 1) else "F.Cu"
-                segments.append((float(st[1]), float(st[2]), float(en[1]), float(en[2]), float(w[1]), lay))
-        elif tag == "via":
-            at = _find_child(node, "at")
-            sz = _find_child(node, "size")
-            if at and sz:
-                vias.append((float(at[1]), float(at[2]), float(sz[1])))
-        elif tag == "footprint":
-            at = _find_child(node, "at")
-            fx = float(at[1]) if (at and len(at) >= 3) else 0.0
-            fy = float(at[2]) if (at and len(at) >= 3) else 0.0
-            frot = float(at[3]) if (at and len(at) >= 4) else 0.0
-            rad = math.radians(-frot)
-            cr, sr = math.cos(rad), math.sin(rad)
-            fp_pad_xs, fp_pad_ys = [], []
-            for child in node[1:]:
-                if isinstance(child, list) and child and child[0] == "pad":
-                    pat = _find_child(child, "at")
-                    psz = _find_child(child, "size")
-                    if pat and psz:
-                        lx, ly = float(pat[1]), float(pat[2])
-                        wx = fx + lx * cr - ly * sr
-                        wy = fy + lx * sr + ly * cr
-                        pw, ph = float(psz[1]), float(psz[2])
-                        pads.append((wx, wy, pw, ph, frot, "F.Cu"))
-                        fp_pad_xs.extend([wx - pw * 0.5, wx + pw * 0.5])
-                        fp_pad_ys.extend([wy - ph * 0.5, wy + ph * 0.5])
-            if fp_pad_xs and fp_pad_ys:
-                bx = 0.5 * (min(fp_pad_xs) + max(fp_pad_xs))
-                by = 0.5 * (min(fp_pad_ys) + max(fp_pad_ys))
-                bw = max(1.0, (max(fp_pad_xs) - min(fp_pad_xs)) * 0.72)
-                bh = max(1.0, (max(fp_pad_ys) - min(fp_pad_ys)) * 0.72)
-                b_height = 1.4 if max(bw, bh) > 5.0 else 0.75
-                packages.append((bx, by, bw, bh, b_height, frot))
-
-    # Determine board bounds in mm
-    all_x = [p[0] for p in edge_pts] + [s[0] for s in segments] + [s[2] for s in segments] + [p[0] for p in pads]
-    all_y = [p[1] for p in edge_pts] + [s[1] for s in segments] + [s[3] for s in segments] + [p[1] for p in pads]
-    if not all_x:
-        raise ValueError(f"KiCad PCB contains no geometry: {path}")
-    cx = 0.5 * (min(all_x) + max(all_x))
-    cy = 0.5 * (min(all_y) + max(all_y))
-    board_w = max(10.0, (max(all_x) - min(all_x)) + (0.0 if edge_pts else 6.0))
-    board_h = max(10.0, (max(all_y) - min(all_y)) + (0.0 if edge_pts else 6.0))
-
-    s = float(scale)
-    t = float(board_thickness_mm) * s
-    top_z = t * 0.5
-
-    parts: list[tuple[Mesh, Material]] = []
-
-    # 1. Emerald solder-mask FR4 substrate with clearcoat
-    mat_board = Material(solder_mask, roughness=0.28, metallic=0.05, grain=0.08, clearcoat=0.88)
-    parts.append((box(board_w * s, board_h * s, t), mat_board))
-
-    # 2. Gold ENIG copper traces & pads
-    copper_meshes: list[Mesh] = []
-    trace_h = max(0.06 * s, 0.004)
-    for x0, y0, x1, y1, w_mm, lay in segments:
-        dx, dy = (x1 - x0) * s, -(y1 - y0) * s
-        seg_len = math.hypot(dx, dy)
-        if seg_len < 1e-6:
-            continue
-        mx = (0.5 * (x0 + x1) - cx) * s
-        my = -(0.5 * (y0 + y1) - cy) * s
-        ang = math.degrees(math.atan2(dy, dx))
-        z_off = (top_z + trace_h * 0.5) if lay == "F.Cu" else (-top_z - trace_h * 0.5)
-        seg_w = max(w_mm * s, 0.012)
-        copper_meshes.append(_offset_mesh(box(seg_len + seg_w * 0.6, seg_w, trace_h), mx, my, z_off, ang))
-
-    pad_h = max(0.09 * s, 0.006)
-    for px, py, pw, ph, rot_deg, _lay in pads:
-        mx, my = (px - cx) * s, -(py - cy) * s
-        copper_meshes.append(_offset_mesh(box(pw * s, ph * s, pad_h), mx, my, top_z + pad_h * 0.5, rot_deg))
-
-    for vx, vy, vsz in vias:
-        mx, my = (vx - cx) * s, -(vy - cy) * s
-        r_via = max(vsz * 0.5 * s, 0.015)
-        copper_meshes.append(_offset_mesh(cylinder(r_via, t + pad_h * 1.4, sides=16), mx, my, 0.0))
-
-    merged_copper = _concat_meshes(copper_meshes)
-    if merged_copper is not None:
-        mat_gold = Material(copper_finish, roughness=0.18, metallic=0.95, grain=0.14)
-        parts.append((merged_copper, mat_gold))
-
-    # 3. Matte-black silicon IC packages & SMD bodies
-    pkg_meshes: list[Mesh] = []
-    for bx, by, bw, bh, b_height, rot_deg in packages:
-        mx, my = (bx - cx) * s, -(by - cy) * s
-        h_s = b_height * s
-        pkg_meshes.append(_offset_mesh(box(bw * s, bh * s, h_s), mx, my, top_z + pad_h + h_s * 0.5, rot_deg))
-
-    merged_pkg = _concat_meshes(pkg_meshes)
-    if merged_pkg is not None:
-        mat_ic = Material("#171b20", roughness=0.46, metallic=0.08, grain=0.18, clearcoat=0.15)
-        parts.append((merged_pkg, mat_ic))
-
     return parts

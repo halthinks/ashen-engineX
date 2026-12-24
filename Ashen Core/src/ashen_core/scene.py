@@ -170,7 +170,7 @@ class Scene:
         return instance
 
     def add_asset(self, parts, position=(0,0,0), rotation=(0,0,0), scale=(1,1,1), casts_shadow=True):
-        """Add a list of (Mesh, Material) pairs returned by load_glb or load_kicad_pcb."""
+        """Add a list of (Mesh, Material) pairs returned by load_glb."""
         added = []
         for mesh, mat in parts:
             added.append(self.add(mesh, mat, position=position, rotation=rotation, scale=scale, casts_shadow=casts_shadow))

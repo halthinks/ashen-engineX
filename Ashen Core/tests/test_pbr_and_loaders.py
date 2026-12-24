@@ -1,4 +1,4 @@
-"""Tests for Ashen Core PBR pipeline (GGX, clearcoat, emissive, ACES) and 3D/PCB loaders."""
+"""Tests for Ashen Core PBR pipeline (GGX, clearcoat, emissive, ACES) and 3D loaders."""
 import json
 import struct
 from pathlib import Path
@@ -16,7 +16,6 @@ from ashen_core import (
     box,
     cylinder,
     load_glb,
-    load_kicad_pcb,
     load_obj,
     load_stl,
 )
@@ -90,7 +89,6 @@ class PbrAndLoaderTests(unittest.TestCase):
         with Renderer(160, 120, shadow_size=256, samples=1) as renderer:
             cam = Camera.look_at((0.0, -3.5, 1.8), (0.0, 0.0, 0.0), fov=40)
 
-            # Dark studio scene with a bright cyan emissive pad
             s_dark = Scene(
                 sun=Sun(direction=(-0.6, -0.4, 0.8), power=0.0),
                 ambient=0.01,
@@ -109,7 +107,6 @@ class PbrAndLoaderTests(unittest.TestCase):
             )
             img = renderer.render(s_dark, cam)
             self.assertEqual(img.shape, (120, 160, 3))
-            # Center pixel should show bright cyan emissive glow even with zero sun/fill
             center = img[60, 80]
             self.assertGreater(int(center[2]), 140)
             self.assertGreater(int(center[2]), int(center[0]) + 40)
@@ -119,7 +116,7 @@ class PbrAndLoaderTests(unittest.TestCase):
             obj_path = Path(tmp) / "tri.obj"
             obj_path.write_text("v 0 0 0\nv 2 0 0\nv 2 2 0\nv 0 2 0\nf 1 2 3 4\n", encoding="utf-8")
             m_obj = load_obj(obj_path, center=True)
-            self.assertEqual(len(m_obj.positions), 6)  # quad triangulated to 2 tris
+            self.assertEqual(len(m_obj.positions), 6)
 
             stl_path = Path(tmp) / "tri.stl"
             stl_path.write_text(
@@ -143,30 +140,11 @@ class PbrAndLoaderTests(unittest.TestCase):
             self.assertAlmostEqual(mat.metallic, 0.9, places=3)
             self.assertAlmostEqual(mat.roughness, 0.2, places=3)
             self.assertGreater(mat.emissive_strength, 0.5)
-
-    def test_load_kicad_pcb(self):
-        pcb_text = """
-        (kicad_pcb (version 20240108) (generator pcbnew)
-          (gr_rect (start 0 0) (end 40 30) (layer "Edge.Cuts"))
-          (segment (start 5 15) (end 35 15) (width 0.5) (layer "F.Cu"))
-          (via (at 20 15) (size 0.8) (drill 0.4))
-          (footprint "Package_QFP:TQFP-32" (at 20 15 0)
-            (pad "1" smd rect (at -4 -4) (size 1.0 0.5) (layers "F.Cu"))
-            (pad "2" smd rect (at 4 4) (size 1.0 0.5) (layers "F.Cu"))
-          )
-        )
-        """
-        with tempfile.TemporaryDirectory() as tmp:
-            pcb_path = Path(tmp) / "board.kicad_pcb"
-            pcb_path.write_text(pcb_text, encoding="utf-8")
-            parts = load_kicad_pcb(pcb_path)
-            self.assertGreaterEqual(len(parts), 3)
             scene = Scene(pbr=True)
             scene.add_asset(parts)
             with Renderer(128, 96, shadow_size=256, samples=1) as renderer:
-                img = renderer.render(scene, Camera.orbit((0, 0, 0), 4.0, -45, 35))
+                img = renderer.render(scene, Camera.orbit((0, 0, 0), 3.0, -45, 35))
             self.assertEqual(img.shape, (96, 128, 3))
-            self.assertGreater(int(img.std()), 5)
 
 
 if __name__ == "__main__":
