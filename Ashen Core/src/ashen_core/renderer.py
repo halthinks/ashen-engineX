@@ -1,5 +1,5 @@
 # Modified in 2026 by halthinks (ashen-engineX 0.2.0) from Ashen Core 0.1.0rc6:
-# added headless Linux EGL/X11/OSMesa context selection, device_index, PBR/clearcoat/emissive bindings, and matrix/lifecycle hardening.
+# added headless Linux EGL/X11/OSMesa context selection, device_index, PBR/clearcoat/emissive/texture bindings, and matrix/lifecycle hardening.
 """Offscreen OpenGL pipeline. All targets belong to one Renderer."""
 from contextlib import ExitStack
 from importlib.resources import files
@@ -10,9 +10,11 @@ import sys
 import moderngl as gl
 import numpy as np
 
-from .scene import Camera, Scene, unit, vector, view_matrix
+from .scene import Camera, Scene, TextureMap, unit, vector, view_matrix
 
 _VALID_BACKENDS = frozenset({"auto", "default", "egl", "x11", "osmesa", "wgl", "cgl", "headless"})
+_VERTEX_FORMAT = "3f 3f 2f 3f 3f 1f 1f 3f"
+_VERTEX_ATTRS = ("point", "normal", "uv", "pigment", "finish", "mirror", "coat", "glow")
 
 
 def _is_strict_pos_int(x) -> bool:
@@ -86,8 +88,12 @@ def _matrix(program, name, value):
     program[name].write(np.asarray(value.T, dtype='f4').tobytes())
 
 
-def _geometry(scene):
-    chunks, casters = [], []
+def _geometry_batches(scene):
+    batches = []
+    casters = []
+    current_key = None
+    current_chunks = []
+
     for item in scene.objects:
         transform = np.asarray(item.transform, dtype=float)
         if transform.shape != (3, 3) or not np.isfinite(transform).all():
@@ -106,6 +112,7 @@ def _geometry(scene):
         if not np.isfinite(norms).all() or np.any(norms < 1e-12):
             raise ValueError("transformed mesh normals must be finite and nonzero")
         normals = normals / norms
+        uvs = item.mesh.uvs if item.mesh.uvs is not None else np.zeros((len(pos), 2), dtype='f4')
         mat = item.material
         attrs = np.r_[
             mat.linear_rgb(),
@@ -116,10 +123,33 @@ def _geometry(scene):
             mat.clearcoat,
             mat.emissive_linear_rgb(),
         ]
-        chunks.append(np.column_stack((pos, normals, np.broadcast_to(attrs, (len(pos), 11)))).astype('f4'))
+        chunk = np.column_stack((pos, normals, uvs, np.broadcast_to(attrs, (len(pos), 11)))).astype('f4')
+        tex_key = (
+            mat.base_texture,
+            mat.metallic_roughness_texture,
+            mat.normal_texture,
+            mat.emissive_texture,
+            float(mat.normal_scale) if mat.normal_texture is not None else 1.0,
+        )
+        if current_chunks and tex_key != current_key:
+            batches.append((np.concatenate(current_chunks), current_key))
+            current_chunks = [chunk]
+            current_key = tex_key
+        else:
+            current_chunks.append(chunk)
+            current_key = tex_key
         if item.casts_shadow:
             casters.append(pos.astype('f4'))
-    return (np.concatenate(chunks) if chunks else None, np.concatenate(casters) if casters else None)
+
+    if current_chunks:
+        batches.append((np.concatenate(current_chunks), current_key))
+    return batches, (np.concatenate(casters) if casters else None)
+
+
+def _geometry(scene):
+    batches, casters = _geometry_batches(scene)
+    vertices = np.concatenate([b[0] for b in batches]) if batches else None
+    return vertices, casters
 
 
 def _sun_matrix(positions, direction):
@@ -182,7 +212,8 @@ class Renderer:
             self.resolved = self._keep(ctx.simple_framebuffer((width, height), components=4))
             self.target = self.resolved if samples == 1 else self._keep(
                 ctx.simple_framebuffer((width, height), components=4, samples=samples))
-            self.fallback_texture = self._keep(ctx.texture((1, 1), 3, bytes(3)))
+            self.fallback_texture = self._keep(ctx.texture((1, 1), 3, bytes(3), alignment=1))
+            self.white_texture = self._keep(ctx.texture((1, 1), 4, bytes([255, 255, 255, 255]), alignment=1))
         except BaseException:
             self.close()
             raise
@@ -218,13 +249,34 @@ class Renderer:
             raise ValueError("horizon, zenith and fill_color components must be nonnegative")
         vp = camera.matrix(self.width / self.height)
         direction = unit(scene.sun.direction, "sun direction")
-        vertices, casters = _geometry(scene)
+        batches, casters = _geometry_batches(scene)
         light = _sun_matrix(casters, direction)
         ctx = self.ctx
+        max_tex = int(ctx.info["GL_MAX_TEXTURE_SIZE"])
         with ExitStack() as temporary:
             def own(obj):
                 temporary.callback(obj.release)
                 return obj
+
+            uploaded_textures: dict[TextureMap, gl.Texture] = {}
+
+            def get_gl_texture(tmap: TextureMap | None) -> gl.Texture:
+                if tmap is None:
+                    return self.white_texture
+                cached = uploaded_textures.get(tmap)
+                if cached is not None:
+                    return cached
+                if max(tmap.width, tmap.height) > max_tex:
+                    raise ValueError(f"TextureMap ({tmap.width}x{tmap.height}) exceeds GL_MAX_TEXTURE_SIZE ({max_tex})")
+                gtex = own(ctx.texture((tmap.width, tmap.height), tmap.channels, tmap.data, alignment=1))
+                gtex.repeat_x = gtex.repeat_y = True
+                if tmap.width > 1 or tmap.height > 1:
+                    gtex.build_mipmaps()
+                    gtex.filter = (gl.LINEAR_MIPMAP_LINEAR, gl.LINEAR)
+                else:
+                    gtex.filter = (gl.LINEAR, gl.LINEAR)
+                uploaded_textures[tmap] = gtex
+                return gtex
 
             self.shadow_target.use()
             self.shadow_target.clear(depth=1)
@@ -235,13 +287,25 @@ class Renderer:
                 _matrix(self.depth, "sun_matrix", light)
                 depth_vao.render()
             program = self.surface
-            vao = None
-            if vertices is not None:
+            draw_calls = []
+            for vertices, tex_key in batches:
                 buf = own(ctx.buffer(vertices.tobytes()))
-                vao = own(ctx.vertex_array(
-                    program,
-                    [(buf, "3f 3f 3f 3f 1f 1f 3f", "point", "normal", "pigment", "finish", "mirror", "coat", "glow")],
-                ))
+                vao = own(ctx.vertex_array(program, [(buf, _VERTEX_FORMAT, *_VERTEX_ATTRS)]))
+                base_tm, mr_tm, norm_tm, em_tm, norm_scale = tex_key
+                gl_texs = (
+                    get_gl_texture(base_tm),
+                    get_gl_texture(mr_tm),
+                    get_gl_texture(norm_tm),
+                    get_gl_texture(em_tm),
+                )
+                flags = (
+                    int(base_tm is not None),
+                    int(mr_tm is not None),
+                    int(norm_tm is not None),
+                    int(em_tm is not None),
+                )
+                draw_calls.append((vao, gl_texs, flags, norm_scale))
+
             reflection = scene.reflection_z is not None
             plane = float(scene.reflection_z) if reflection else 0.0
             if not np.isfinite([plane, scene.surface_time]).all():
@@ -254,11 +318,18 @@ class Renderer:
                                 ("mirror_map", 1), ("mirror_enabled", reflection), ("surface_time", scene.surface_time),
                                 ("plane_z", plane), ("viewport_px", (self.width, self.height)),
                                 ("pbr_enabled", bool(scene.pbr)), ("exposure", float(scene.exposure)),
-                                ("fill_power", float(scene.fill_power))):
-                program[name].value = value
+                                ("fill_power", float(scene.fill_power)),
+                                ("base_color_map", 3), ("metallic_roughness_map", 4),
+                                ("normal_map", 5), ("emissive_map", 6)):
+                if name in program:
+                    program[name].value = value
             self.shadow.use(0)
             self.caster_slope.use(2)
             program["caster_slope_map"].value = 2
+            self.white_texture.use(3)
+            self.white_texture.use(4)
+            self.white_texture.use(5)
+            self.white_texture.use(6)
 
             def draw_view(target, matrix, eye, mirrored):
                 if not np.isfinite(matrix).all():
@@ -276,12 +347,21 @@ class Renderer:
                 for name, value in (("eye", eye), ("light_dir", direction), ("zenith", zenith), ("horizon", horizon)):
                     self.sky[name].value = tuple(value)
                 self.background.render(vertices=3)
-                if vao is not None:
+                if draw_calls:
                     ctx.enable(gl.DEPTH_TEST)
                     _matrix(program, "camera_matrix", matrix)
                     program["eye"].value = tuple(eye)
                     program["mirror_pass"].value = mirrored
-                    vao.render()
+                    for vao, gl_texs, flags, norm_scale in draw_calls:
+                        gl_texs[0].use(3)
+                        gl_texs[1].use(4)
+                        gl_texs[2].use(5)
+                        gl_texs[3].use(6)
+                        if "tex_flags" in program:
+                            program["tex_flags"].value = flags
+                        if "normal_scale" in program:
+                            program["normal_scale"].value = norm_scale
+                        vao.render()
 
             self.fallback_texture.use(1)
             if reflection:

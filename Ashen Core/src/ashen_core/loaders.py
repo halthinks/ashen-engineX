@@ -1,22 +1,28 @@
-# Added in 2026 by halthinks (ashen-engineX 0.2.0): hardened OBJ, STL, and binary glTF 2.0 (GLB) 3D mesh loaders.
+# Added in 2026 by halthinks (ashen-engineX 0.2.0): hardened OBJ, STL, and binary glTF 2.0 (GLB) 3D mesh & embedded texture loaders.
 """Native 3D mesh loaders for Ashen Core (OBJ, STL, GLB)."""
 from __future__ import annotations
 
+import base64
+import binascii
+import io
 import json
 import math
 from pathlib import Path
 import struct
 
 import numpy as np
+from PIL import Image, UnidentifiedImageError
 
-from .scene import Material, Mesh
+from .scene import MAX_TEXTURE_DIMENSION, Material, Mesh, TextureMap
 
 MAX_ASSET_FILE_BYTES = 256 * 1024 * 1024  # 256 MiB
+MAX_DATA_URI_CHARS = 64 * 1024 * 1024     # 64 MiB
 MAX_OBJ_LINES = 5_000_000
 MAX_MESH_VERTICES = 10_000_000
 MAX_GLTF_ACCESSOR_ELEMENTS = 10_000_000
 MAX_GLTF_DEPTH = 64
 MAX_GLTF_VISITS = 100_000
+_ALLOWED_GLTF_IMAGE_FORMATS = frozenset({"PNG", "JPEG", "WEBP", "BMP", "TGA"})
 
 
 def _read_bounded_bytes(path: str | Path, max_bytes: int = MAX_ASSET_FILE_BYTES) -> bytes:
@@ -42,8 +48,15 @@ def _rgb_float_to_hex(rgb) -> str:
     return f"#{vals[0]:02x}{vals[1]:02x}{vals[2]:02x}"
 
 
-def _mesh_from_indexed(positions: np.ndarray, indices: np.ndarray | None, normals: np.ndarray | None = None,
-                       *, scale: float = 1.0, center: bool = False) -> Mesh:
+def _mesh_from_indexed(
+    positions: np.ndarray,
+    indices: np.ndarray | None,
+    normals: np.ndarray | None = None,
+    *,
+    uvs: np.ndarray | None = None,
+    scale: float = 1.0,
+    center: bool = False,
+) -> Mesh:
     if isinstance(scale, bool) or not isinstance(scale, (int, float)) or not math.isfinite(float(scale)) or float(scale) <= 0.0:
         raise ValueError(f"scale must be finite and positive, got {scale!r}")
     pos = np.asarray(positions, dtype=np.float32)
@@ -59,6 +72,14 @@ def _mesh_from_indexed(positions: np.ndarray, indices: np.ndarray | None, normal
             raise ValueError(f"normals shape {nrm_src.shape} must match positions shape {pos.shape}")
         if not np.all(np.isfinite(nrm_src)):
             raise ValueError("normals contain non-finite (NaN/Inf) values")
+
+    uv_src = None
+    if uvs is not None:
+        uv_src = np.asarray(uvs, dtype=np.float32)
+        if uv_src.ndim != 2 or uv_src.shape != (len(pos), 2):
+            raise ValueError(f"uvs shape {uv_src.shape} must be ({len(pos)}, 2)")
+        if not np.all(np.isfinite(uv_src)):
+            raise ValueError("uvs contain non-finite (NaN/Inf) values")
 
     if center:
         lo, hi = pos.min(axis=0), pos.max(axis=0)
@@ -81,6 +102,7 @@ def _mesh_from_indexed(positions: np.ndarray, indices: np.ndarray | None, normal
             raise ValueError(f"triangle index out of range [0, {len(pos)})")
         tri_pos = pos[idx]
         nrm = nrm_src[idx] if nrm_src is not None else None
+        tri_uv = uv_src[idx] if uv_src is not None else None
     else:
         if len(pos) % 3 != 0:
             raise ValueError("unindexed triangle positions must be divisible by 3")
@@ -88,6 +110,7 @@ def _mesh_from_indexed(positions: np.ndarray, indices: np.ndarray | None, normal
             raise ValueError(f"triangle vertex count {len(pos)} exceeds limit {MAX_MESH_VERTICES}")
         tri_pos = pos
         nrm = nrm_src
+        tri_uv = uv_src
 
     if nrm is None:
         tris = tri_pos.reshape(-1, 3, 3).astype(np.float64)
@@ -101,6 +124,8 @@ def _mesh_from_indexed(positions: np.ndarray, indices: np.ndarray | None, normal
             if len(tris_f32) == 0:
                 raise ValueError("mesh contains only degenerate triangles")
             tri_pos = tris_f32.reshape(-1, 3)
+            if tri_uv is not None:
+                tri_uv = tri_uv.reshape(-1, 3, 2)[valid].reshape(-1, 2)
         face_n = (face_n / lengths).astype(np.float32)
         nrm = np.repeat(face_n, 3, axis=0)
     else:
@@ -112,7 +137,11 @@ def _mesh_from_indexed(positions: np.ndarray, indices: np.ndarray | None, normal
             lens = np.linalg.norm(nrm.astype(np.float64), axis=1, keepdims=True)
         nrm = (nrm.astype(np.float64) / lens).astype(np.float32)
 
-    return Mesh(tri_pos.astype(np.float32), nrm.astype(np.float32))
+    return Mesh(
+        tri_pos.astype(np.float32),
+        nrm.astype(np.float32),
+        tri_uv.astype(np.float32) if tri_uv is not None else None,
+    )
 
 
 def _resolve_obj_index(raw_tok: str, count: int, kind: str) -> int:
@@ -129,17 +158,20 @@ def _resolve_obj_index(raw_tok: str, count: int, kind: str) -> int:
 
 
 def load_obj(path: str | Path, *, scale: float = 1.0, center: bool = False) -> Mesh:
-    """Load a Wavefront .obj file into an Ashen Core Mesh."""
+    """Load a Wavefront .obj file into an Ashen Core Mesh (preserving vt UVs and vn normals when present)."""
     raw_bytes = _read_bounded_bytes(path)
     lines = raw_bytes.decode("utf-8", errors="ignore").splitlines()
     if len(lines) > MAX_OBJ_LINES:
         raise ValueError(f"OBJ line count {len(lines)} exceeds limit {MAX_OBJ_LINES}")
 
     verts: list[tuple[float, float, float]] = []
+    vtcoords: list[tuple[float, float]] = []
     vnorms: list[tuple[float, float, float]] = []
     out_pos: list[tuple[float, float, float]] = []
+    out_uv: list[tuple[float, float]] = []
     out_nrm: list[tuple[float, float, float]] = []
     has_all_normals = True
+    has_all_uvs = True
 
     for raw in lines:
         line = raw.strip()
@@ -152,6 +184,11 @@ def load_obj(path: str | Path, *, scale: float = 1.0, center: bool = False) -> M
             if not all(math.isfinite(c) for c in xyz):
                 raise ValueError("OBJ vertex contains non-finite coordinates")
             verts.append(xyz)
+        elif tag == "vt" and len(parts) >= 3:
+            uv = (float(parts[1]), 1.0 - float(parts[2]))
+            if not all(math.isfinite(c) for c in uv):
+                raise ValueError("OBJ texture coordinate contains non-finite values")
+            vtcoords.append(uv)
         elif tag == "vn" and len(parts) >= 4:
             nxyz = (float(parts[1]), float(parts[2]), float(parts[3]))
             if not all(math.isfinite(c) for c in nxyz):
@@ -161,12 +198,18 @@ def load_obj(path: str | Path, *, scale: float = 1.0, center: bool = False) -> M
             if len(parts) < 4:
                 raise ValueError("OBJ face requires at least 3 vertices")
             face_v: list[int] = []
+            face_vt: list[int | None] = []
             face_vn: list[int | None] = []
             for tok in parts[1:]:
                 comps = tok.split("/")
                 if not comps[0]:
                     raise ValueError(f"OBJ face token missing vertex index: {tok!r}")
                 face_v.append(_resolve_obj_index(comps[0], len(verts), "vertex"))
+                if len(comps) >= 2 and comps[1]:
+                    face_vt.append(_resolve_obj_index(comps[1], len(vtcoords), "texcoord"))
+                else:
+                    face_vt.append(None)
+                    has_all_uvs = False
                 if len(comps) >= 3 and comps[2]:
                     face_vn.append(_resolve_obj_index(comps[2], len(vnorms), "normal"))
                 else:
@@ -176,8 +219,14 @@ def load_obj(path: str | Path, *, scale: float = 1.0, center: bool = False) -> M
             if len(out_pos) + added_verts > MAX_MESH_VERTICES:
                 raise ValueError(f"OBJ expanded vertex count exceeds limit {MAX_MESH_VERTICES}")
             for k in range(1, len(face_v) - 1):
-                for idx_v, idx_n in ((face_v[0], face_vn[0]), (face_v[k], face_vn[k]), (face_v[k + 1], face_vn[k + 1])):
+                for idx_v, idx_vt, idx_n in (
+                    (face_v[0], face_vt[0], face_vn[0]),
+                    (face_v[k], face_vt[k], face_vn[k]),
+                    (face_v[k + 1], face_vt[k + 1], face_vn[k + 1]),
+                ):
                     out_pos.append(verts[idx_v])
+                    if idx_vt is not None:
+                        out_uv.append(vtcoords[idx_vt])
                     if idx_n is not None:
                         out_nrm.append(vnorms[idx_n])
 
@@ -185,7 +234,8 @@ def load_obj(path: str | Path, *, scale: float = 1.0, center: bool = False) -> M
         raise ValueError(f"OBJ file contains no faces: {path}")
     pos = np.asarray(out_pos, dtype=np.float32)
     nrm = np.asarray(out_nrm, dtype=np.float32) if (has_all_normals and len(out_nrm) == len(out_pos)) else None
-    return _mesh_from_indexed(pos, None, nrm, scale=scale, center=center)
+    uvs = np.asarray(out_uv, dtype=np.float32) if (has_all_uvs and len(out_uv) == len(out_pos)) else None
+    return _mesh_from_indexed(pos, None, nrm, uvs=uvs, scale=scale, center=center)
 
 
 def load_stl(path: str | Path, *, scale: float = 1.0, center: bool = False) -> Mesh:
@@ -236,6 +286,7 @@ _GLTF_COMPONENT_DTYPE = {
     5126: np.float32,
 }
 _GLTF_INDEX_TYPES = {5121, 5123, 5125}
+_GLTF_UV_TYPES = {5121, 5123, 5126}
 _GLTF_TYPE_COUNT = {
     "SCALAR": 1,
     "VEC2": 2,
@@ -329,6 +380,38 @@ def _load_gltf_indices(gltf: dict, bin_blob: bytes, accessor_index: int) -> np.n
     return _gltf_accessor_array(gltf, bin_blob, accessor_index)
 
 
+def _load_gltf_uvs(gltf: dict, bin_blob: bytes, accessor_index: int) -> np.ndarray:
+    acc = _require_index(gltf.get("accessors", []), accessor_index, "accessors")
+    comp_type = acc.get("componentType")
+    if acc.get("type") != "VEC2" or comp_type not in _GLTF_UV_TYPES:
+        raise ValueError(
+            f"GLB TEXCOORD_0 accessor must be VEC2 float/uint8/uint16, got type={acc.get('type')!r} componentType={comp_type!r}"
+        )
+    arr = _gltf_accessor_array(gltf, bin_blob, accessor_index).astype(np.float32)
+    if comp_type == 5121:
+        arr = arr * (1.0 / 255.0)
+    elif comp_type == 5123:
+        arr = arr * (1.0 / 65535.0)
+    if not np.all(np.isfinite(arr)):
+        raise ValueError("GLB TEXCOORD_0 contains non-finite values")
+    return arr
+
+
+def _decode_embedded_image_bytes(img_bytes: bytes) -> TextureMap:
+    if not img_bytes:
+        raise ValueError("GLB embedded image is empty")
+    try:
+        with Image.open(io.BytesIO(img_bytes)) as im:
+            if im.format not in _ALLOWED_GLTF_IMAGE_FORMATS:
+                raise ValueError(f"Unsupported GLB image format: {im.format!r}")
+            w, h = im.size
+            if not (1 <= w <= MAX_TEXTURE_DIMENSION and 1 <= h <= MAX_TEXTURE_DIMENSION):
+                raise ValueError(f"GLB texture dimensions {w}x{h} exceed maximum {MAX_TEXTURE_DIMENSION}")
+            return TextureMap.from_image(im)
+    except (UnidentifiedImageError, OSError, Image.DecompressionBombError) as exc:
+        raise ValueError(f"Invalid GLB embedded image data: {exc}") from exc
+
+
 def _node_matrix(node: dict) -> np.ndarray:
     if "matrix" in node:
         raw_m = np.asarray(node["matrix"], dtype=float)
@@ -358,7 +441,7 @@ def _node_matrix(node: dict) -> np.ndarray:
 
 
 def load_glb(path: str | Path, *, scale: float = 1.0, center: bool = False, y_up_to_z_up: bool = True) -> list[tuple[Mesh, Material]]:
-    """Load a binary glTF 2.0 (.glb) asset into (Mesh, Material) pairs for Scene.add_asset()."""
+    """Load a binary glTF 2.0 (.glb) asset (including embedded PBR/normal/emissive textures) into (Mesh, Material) pairs."""
     raw = _read_bounded_bytes(path)
     if len(raw) < 20 or raw[:4] != b"glTF":
         raise ValueError(f"Not a valid binary glTF (.glb) file: {path}")
@@ -404,8 +487,63 @@ def load_glb(path: str | Path, *, scale: float = 1.0, center: bool = False, y_up
     bin_bytes = b"" if bin_blob is None else bin_blob
 
     materials_raw = gltf.get("materials", [])
-    if not isinstance(materials_raw, list):
-        raise ValueError("GLB materials must be a list")
+    textures_raw = gltf.get("textures", [])
+    images_raw = gltf.get("images", [])
+    if not isinstance(materials_raw, list) or not isinstance(textures_raw, list) or not isinstance(images_raw, list):
+        raise ValueError("GLB materials, textures, and images tables must be lists")
+
+    decoded_images: dict[int, TextureMap] = {}
+    decoded_materials: dict[int, Material] = {}
+
+    def _image_for(img_idx) -> TextureMap:
+        if not _is_strict_nonneg_int(img_idx):
+            raise ValueError(f"Invalid GLB image index: {img_idx!r}")
+        cached = decoded_images.get(img_idx)
+        if cached is not None:
+            return cached
+        img_def = _require_index(images_raw, img_idx, "images")
+        if "bufferView" in img_def:
+            bv = _require_index(gltf.get("bufferViews", []), img_def["bufferView"], "bufferViews")
+            buf_idx = bv.get("buffer", 0)
+            if not _is_strict_nonneg_int(buf_idx) or buf_idx != 0:
+                raise ValueError(f"Unsupported glTF image buffer index: {buf_idx!r}")
+            bv_offset = bv.get("byteOffset", 0)
+            bv_length = bv.get("byteLength")
+            if not _is_strict_nonneg_int(bv_offset) or not _is_strict_nonneg_int(bv_length) or bv_length == 0:
+                raise ValueError("Invalid GLB image bufferView offset or length")
+            if bv_offset + bv_length > len(bin_bytes):
+                raise ValueError("GLB image bufferView exceeds BIN chunk bounds")
+            raw_img = bin_bytes[bv_offset:bv_offset + bv_length]
+        elif "uri" in img_def:
+            uri = img_def["uri"]
+            if not isinstance(uri, str) or not uri.startswith("data:image/"):
+                raise ValueError("External image URIs are not supported in GLB files")
+            if len(uri) > MAX_DATA_URI_CHARS or ";base64," not in uri:
+                raise ValueError("GLB data URI image must be bounded base64")
+            _, b64_payload = uri.split(";base64,", 1)
+            try:
+                raw_img = base64.b64decode(b64_payload, validate=True)
+            except binascii.Error as exc:
+                raise ValueError(f"Invalid base64 data URI in GLB image: {exc}") from exc
+        else:
+            raise ValueError(f"GLB images[{img_idx}] missing bufferView or inline data URI")
+        tmap = _decode_embedded_image_bytes(raw_img)
+        decoded_images[img_idx] = tmap
+        return tmap
+
+    def _texture_for(tex_info, label: str) -> TextureMap | None:
+        if tex_info is None:
+            return None
+        if not isinstance(tex_info, dict) or "index" not in tex_info:
+            raise ValueError(f"GLB {label} must be an object with an index")
+        tex_coord = tex_info.get("texCoord", 0)
+        if not _is_strict_nonneg_int(tex_coord):
+            raise ValueError(f"Invalid {label}.texCoord: {tex_coord!r}")
+        tex_def = _require_index(textures_raw, tex_info["index"], "textures")
+        if "source" not in tex_def:
+            return None
+        tmap = _image_for(tex_def["source"])
+        return tmap if tex_coord == 0 else None
 
     def _mat_for(idx) -> Material:
         if idx is None:
@@ -414,15 +552,33 @@ def load_glb(path: str | Path, *, scale: float = 1.0, center: bool = False, y_up
             raise ValueError(f"Invalid GLB material index: {idx!r}")
         if idx >= len(materials_raw):
             return Material("#b8bec4", roughness=0.5, metallic=0.0)
+        cached_mat = decoded_materials.get(idx)
+        if cached_mat is not None:
+            return cached_mat
         m = materials_raw[idx]
         if not isinstance(m, dict):
             raise ValueError(f"GLB materials[{idx}] must be an object")
         pbr = m.get("pbrMetallicRoughness", {})
         if not isinstance(pbr, dict):
             raise ValueError("pbrMetallicRoughness must be an object")
-        base = pbr.get("baseColorFactor", [0.8, 0.8, 0.8, 1.0])
-        metallic = float(pbr.get("metallicFactor", 0.0))
-        roughness = float(pbr.get("roughnessFactor", 0.6))
+        base_tex = _texture_for(pbr.get("baseColorTexture"), "baseColorTexture")
+        mr_tex = _texture_for(pbr.get("metallicRoughnessTexture"), "metallicRoughnessTexture")
+        norm_info = m.get("normalTexture")
+        norm_tex = _texture_for(norm_info, "normalTexture")
+        norm_scale = 1.0
+        if norm_info is not None:
+            raw_ns = norm_info.get("scale", 1.0)
+            if isinstance(raw_ns, bool) or not isinstance(raw_ns, (int, float)) or not math.isfinite(float(raw_ns)) or float(raw_ns) < 0.0:
+                raise ValueError("normalTexture.scale must be finite and nonnegative")
+            norm_scale = float(raw_ns)
+        em_tex = _texture_for(m.get("emissiveTexture"), "emissiveTexture")
+
+        default_base = [1.0, 1.0, 1.0, 1.0] if base_tex is not None else [0.8, 0.8, 0.8, 1.0]
+        default_metal = 1.0 if mr_tex is not None else 0.0
+        default_rough = 1.0 if mr_tex is not None else 0.6
+        base = pbr.get("baseColorFactor", default_base)
+        metallic = float(pbr.get("metallicFactor", default_metal))
+        roughness = float(pbr.get("roughnessFactor", default_rough))
         emissive = m.get("emissiveFactor", [0.0, 0.0, 0.0])
         if len(emissive) < 3 or not all(math.isfinite(float(c)) for c in emissive[:3]):
             raise ValueError("emissiveFactor must contain 3 finite numbers")
@@ -440,14 +596,21 @@ def load_glb(path: str | Path, *, scale: float = 1.0, center: bool = False, y_up
             coat = float(cc.get("clearcoatFactor", 0.0))
             if not math.isfinite(coat):
                 raise ValueError("clearcoatFactor must be finite")
-        return Material(
+        built = Material(
             _rgb_float_to_hex(base),
             roughness=max(0.0, min(1.0, roughness)),
             metallic=max(0.0, min(1.0, metallic)),
             clearcoat=max(0.0, min(1.0, coat)),
             emissive=em_hex,
             emissive_strength=em_max,
+            base_texture=base_tex,
+            metallic_roughness_texture=mr_tex,
+            normal_texture=norm_tex,
+            emissive_texture=em_tex,
+            normal_scale=norm_scale,
         )
+        decoded_materials[idx] = built
+        return built
 
     axis_conv = np.array([
         [1.0, 0.0, 0.0, 0.0],
@@ -460,7 +623,7 @@ def load_glb(path: str | Path, *, scale: float = 1.0, center: bool = False, y_up
     meshes = gltf.get("meshes", [])
     if not isinstance(nodes, list) or not isinstance(meshes, list):
         raise ValueError("GLB nodes and meshes must be lists")
-    collected: list[tuple[np.ndarray, np.ndarray | None, np.ndarray | None, Material]] = []
+    collected: list[tuple[np.ndarray, np.ndarray | None, np.ndarray | None, np.ndarray | None, Material]] = []
     total_vertices = 0
     visiting: set[int] = set()
     visits = 0
@@ -504,12 +667,17 @@ def load_glb(path: str | Path, *, scale: float = 1.0, center: bool = False, y_up
                     raise ValueError("GLB NORMAL accessor must have type VEC3")
                 nrm = _gltf_accessor_array(gltf, bin_bytes, attrs["NORMAL"]).astype(np.float64)
                 nrm_w = (nrm @ inv_t.T).astype(np.float32)
+            uv_w = None
+            if "TEXCOORD_0" in attrs:
+                uv_w = _load_gltf_uvs(gltf, bin_bytes, attrs["TEXCOORD_0"])
+                if len(uv_w) != len(pos_w):
+                    raise ValueError(f"GLB TEXCOORD_0 count {len(uv_w)} must match POSITION count {len(pos_w)}")
             idx = _load_gltf_indices(gltf, bin_bytes, prim["indices"]) if "indices" in prim else None
             added = len(idx) if idx is not None else len(pos_w)
             total_vertices += added
             if total_vertices > MAX_MESH_VERTICES:
                 raise ValueError(f"GLB total expanded vertex count {total_vertices} exceeds limit {MAX_MESH_VERTICES}")
-            collected.append((pos_w, idx, nrm_w, _mat_for(prim.get("material"))))
+            collected.append((pos_w, idx, nrm_w, uv_w, _mat_for(prim.get("material"))))
 
     def _visit(node_idx: int, parent_mat: np.ndarray, depth: int = 0) -> None:
         nonlocal visits
@@ -566,7 +734,7 @@ def load_glb(path: str | Path, *, scale: float = 1.0, center: bool = False, y_up
         shift = 0.5 * (all_p.min(axis=0) + all_p.max(axis=0))
 
     parts: list[tuple[Mesh, Material]] = []
-    for pos_w, idx, nrm_w, mat in collected:
-        mesh = _mesh_from_indexed(pos_w - shift, idx, nrm_w, scale=scale, center=False)
+    for pos_w, idx, nrm_w, uv_w, mat in collected:
+        mesh = _mesh_from_indexed(pos_w - shift, idx, nrm_w, uvs=uv_w, scale=scale, center=False)
         parts.append((mesh, mat))
     return parts

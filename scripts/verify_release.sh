@@ -57,6 +57,9 @@ TMP_SMOKE="$(mktemp -d)"
 PYTHONPATH="${CORE_DIR}/src" ASHEN_GL_BACKEND="${ASHEN_GL_BACKEND:-egl}" \
     python3 "${REPO_ROOT}/examples/pbr_studio_demo.py" \
     --out "${TMP_SMOKE}/pbr" --still --flight --seconds 0.25 --fps 8 --width 320 --height 180 --samples 1 --shadow-size 256
+PYTHONPATH="${CORE_DIR}/src" ASHEN_GL_BACKEND="${ASHEN_GL_BACKEND:-egl}" \
+    python3 "${REPO_ROOT}/examples/pbr_studio_demo.py" \
+    --out "${TMP_SMOKE}/pbr_stream" --flight --stream --codec prores --seconds 0.25 --fps 8 --width 320 --height 180 --samples 1 --shadow-size 256
 ASHEN_GL_BACKEND="${ASHEN_GL_BACKEND:-egl}" \
     python3 "${REPO_ROOT}/examples/nvenc_8k_stream.py" \
     --width 320 --height 180 --duration 0.5 --fps 8 --codec libx264 --keyframe "${TMP_SMOKE}/key.png"
@@ -94,7 +97,11 @@ with tempfile.TemporaryDirectory() as check_dir:
 print(f"    Packaged & verified {len(all_names)} Core files -> {zip_out.name}")
 ' "${CORE_DIR}" "${OUT_DIR}/Ashen-Core-X-0.2.0.zip"
 
-python3 -m pip wheel --no-deps --no-build-isolation -w "${OUT_DIR}" "${CORE_DIR}"
+BUILD_ISO_FLAG="--no-build-isolation"
+if ! python3 -c "import setuptools, packaging.licenses" >/dev/null 2>&1; then
+    BUILD_ISO_FLAG=""
+fi
+python3 -m pip wheel --no-deps ${BUILD_ISO_FLAG} -w "${OUT_DIR}" "${CORE_DIR}"
 (cd "${CORE_DIR}" && python3 -c 'import setuptools.build_meta as bm, sys; bm.build_sdist(sys.argv[1])' "${OUT_DIR}")
 rm -rf -- "${CORE_DIR}/build" "${CORE_DIR}/src/ashen_core.egg-info"
 

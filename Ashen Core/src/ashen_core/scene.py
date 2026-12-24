@@ -1,10 +1,12 @@
 # Modified in 2026 by halthinks (ashen-engineX 0.2.0) from Ashen Core 0.1.0rc6:
-# added PBR clearcoat/emissive Material fields, Scene PBR/exposure/fill controls, and Scene.add_asset().
+# added TextureMap, Mesh.uvs, PBR clearcoat/emissive/texture Material fields, Camera roll, Scene PBR controls, and Scene.add_asset().
 """Scene data and coordinate conventions for Ashen Core."""
 from dataclasses import dataclass, field
 import math
 
 import numpy as np
+
+MAX_TEXTURE_DIMENSION = 4096
 
 
 def vector(value, name):
@@ -35,11 +37,63 @@ def _hex_to_linear_rgb(value):
     return np.where(rgb <= 0.04045, rgb / 12.92, ((rgb + 0.055) / 1.055) ** 2.4)
 
 
+@dataclass(frozen=True)
+class TextureMap:
+    """Immutable top-down RGB/RGBA8 2D texture image for PBR materials."""
+    width: int
+    height: int
+    channels: int
+    data: bytes
+
+    def __post_init__(self):
+        for val, label in ((self.width, "width"), (self.height, "height"), (self.channels, "channels")):
+            if isinstance(val, bool) or not isinstance(val, int):
+                raise ValueError(f"TextureMap {label} must be an integer")
+        if not (1 <= self.width <= MAX_TEXTURE_DIMENSION and 1 <= self.height <= MAX_TEXTURE_DIMENSION):
+            raise ValueError(f"TextureMap dimensions must lie in 1..{MAX_TEXTURE_DIMENSION} (got {self.width}x{self.height})")
+        if self.channels not in (3, 4):
+            raise ValueError("TextureMap channels must be 3 (RGB) or 4 (RGBA)")
+        if not isinstance(self.data, bytes) or len(self.data) != self.width * self.height * self.channels:
+            raise ValueError("TextureMap data must be packed bytes matching width * height * channels")
+
+    @classmethod
+    def from_array(cls, pixels) -> "TextureMap":
+        arr = np.asarray(pixels)
+        if arr.dtype != np.uint8:
+            raise ValueError("TextureMap.from_array expects a uint8 array")
+        if arr.ndim == 2:
+            arr = np.repeat(arr[:, :, None], 3, axis=2)
+        if arr.ndim != 3 or arr.shape[2] not in (3, 4):
+            raise ValueError("TextureMap.from_array expects shape H×W×3 or H×W×4")
+        h, w, c = arr.shape
+        if not (1 <= w <= MAX_TEXTURE_DIMENSION and 1 <= h <= MAX_TEXTURE_DIMENSION):
+            raise ValueError(f"TextureMap dimensions must lie in 1..{MAX_TEXTURE_DIMENSION} (got {w}x{h})")
+        return cls(int(w), int(h), int(c), np.ascontiguousarray(arr).tobytes())
+
+    @classmethod
+    def from_image(cls, image) -> "TextureMap":
+        w, h = image.size
+        if not (1 <= w <= MAX_TEXTURE_DIMENSION and 1 <= h <= MAX_TEXTURE_DIMENSION):
+            raise ValueError(f"TextureMap dimensions must lie in 1..{MAX_TEXTURE_DIMENSION} (got {w}x{h})")
+        has_alpha = "A" in image.getbands() or "transparency" in getattr(image, "info", {})
+        conv = image.convert("RGBA" if has_alpha else "RGB")
+        return cls.from_array(np.asarray(conv, dtype=np.uint8))
+
+
+def _coerce_texture(value, field_name: str) -> TextureMap | None:
+    if value is None or isinstance(value, TextureMap):
+        return value
+    if isinstance(value, np.ndarray):
+        return TextureMap.from_array(value)
+    raise TypeError(f"{field_name} must be a TextureMap, uint8 ndarray, or None")
+
+
 @dataclass(eq=False)
 class Mesh:
-    """Local triangle vertices and their normals, expanded in draw order."""
+    """Local triangle vertices, normals, and optional UV coordinates, expanded in draw order."""
     positions: np.ndarray
     normals: np.ndarray
+    uvs: np.ndarray | None = None
 
     def __post_init__(self):
         p, n = (np.array(data, dtype='f4', copy=True) for data in (self.positions, self.normals))
@@ -50,6 +104,11 @@ class Mesh:
         lengths = np.linalg.norm(n.astype('f8'), axis=1)
         if not np.isfinite(lengths).all() or np.any(lengths < 1e-8):
             raise ValueError("Mesh vertices and normals must be finite with nonzero normals")
+        if self.uvs is not None:
+            uv = np.array(self.uvs, dtype='f4', copy=True)
+            if uv.ndim != 2 or uv.shape != (len(p), 2) or not np.isfinite(uv).all():
+                raise ValueError("Mesh uvs must be finite N×2 coordinates matching positions")
+            self.uvs = uv
         self.positions, self.normals = p, n
 
 
@@ -63,14 +122,23 @@ class Material:
     clearcoat: float = 0.0
     emissive: str = "#000000"
     emissive_strength: float = 0.0
+    base_texture: TextureMap | None = None
+    metallic_roughness_texture: TextureMap | None = None
+    normal_texture: TextureMap | None = None
+    emissive_texture: TextureMap | None = None
+    normal_scale: float = 1.0
 
     def __post_init__(self):
         _validate_hex_rgb(self.color, "color")
         _validate_hex_rgb(self.emissive, "emissive")
         if not all(0 <= x <= 1 for x in (self.roughness, self.metallic, self.grain, self.reflection, self.clearcoat)):
             raise ValueError("roughness, metallic, grain, reflection and clearcoat must lie between 0 and 1")
-        if not math.isfinite(self.emissive_strength) or self.emissive_strength < 0:
+        if isinstance(self.emissive_strength, bool) or not isinstance(self.emissive_strength, (int, float)) or not math.isfinite(self.emissive_strength) or self.emissive_strength < 0:
             raise ValueError("emissive_strength must be finite and nonnegative")
+        if isinstance(self.normal_scale, bool) or not isinstance(self.normal_scale, (int, float)) or not math.isfinite(self.normal_scale) or self.normal_scale < 0:
+            raise ValueError("normal_scale must be finite and nonnegative")
+        for attr in ("base_texture", "metallic_roughness_texture", "normal_texture", "emissive_texture"):
+            object.__setattr__(self, attr, _coerce_texture(getattr(self, attr), attr))
 
     def linear_rgb(self):
         return _hex_to_linear_rgb(self.color)
