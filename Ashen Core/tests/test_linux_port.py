@@ -1,15 +1,19 @@
-"""Tests for Linux headless OpenGL context selection and MP4 encoding."""
+"""Tests for Linux headless OpenGL context selection, BT.709 MP4 encoding, camera roll, and motion blur."""
 import os
 from pathlib import Path
 import shutil
+import subprocess
 import tempfile
 import unittest
 from unittest.mock import MagicMock, patch
 
 import numpy as np
+from PIL import Image
 
-from ashen_core import Renderer, encode_mp4, save_png
+from ashen_core import Camera, Material, Renderer, Scene, box, encode_mp4, render_sequence, save_png
+from ashen_core.cli import _nvidia_egl_hint
 from ashen_core.renderer import _create_context, _parse_device_index
+from ashen_core.scene import view_matrix
 
 
 class LinuxBackendSelectionTests(unittest.TestCase):
@@ -50,6 +54,46 @@ class LinuxBackendSelectionTests(unittest.TestCase):
                 {"require": 330, "backend": "osmesa"},
             ])
 
+    def test_linux_auto_with_display_tries_egl_x11_osmesa(self):
+        fake_ctx = MagicMock()
+        calls = []
+
+        def fake_create(**kwargs):
+            calls.append(kwargs)
+            if kwargs.get("backend") == "egl":
+                raise RuntimeError("no egl")
+            return fake_ctx
+
+        with patch("ashen_core.renderer.sys.platform", "linux"), \
+             patch.dict(os.environ, {"DISPLAY": ":0"}, clear=False), \
+             patch("ashen_core.renderer.gl.create_standalone_context", side_effect=fake_create):
+            os.environ.pop("ASHEN_GL_BACKEND", None)
+            os.environ.pop("ASHEN_GL_DEVICE_INDEX", None)
+            ctx, used = _create_context(require=330)
+            self.assertIs(ctx, fake_ctx)
+            self.assertEqual(used, "x11")
+            self.assertEqual(calls, [
+                {"require": 330, "backend": "egl"},
+                {"require": 330},
+            ])
+
+    def test_linux_explicit_x11_omits_glcontext_backend_kwarg(self):
+        fake_ctx = MagicMock()
+        with patch("ashen_core.renderer.sys.platform", "linux"), \
+             patch.dict(os.environ, {"ASHEN_GL_BACKEND": "x11"}, clear=False), \
+             patch("ashen_core.renderer.gl.create_standalone_context", return_value=fake_ctx) as mock_gl:
+            ctx, used = _create_context(require=330)
+            self.assertIs(ctx, fake_ctx)
+            self.assertEqual(used, "x11")
+            mock_gl.assert_called_once_with(require=330)
+
+        with patch("ashen_core.renderer.sys.platform", "linux"), \
+             patch("ashen_core.renderer.gl.create_standalone_context", return_value=fake_ctx) as mock_gl2:
+            ctx, used = _create_context(require=330, backend="x11")
+            self.assertIs(ctx, fake_ctx)
+            self.assertEqual(used, "x11")
+            mock_gl2.assert_called_once_with(require=330)
+
     def test_linux_explicit_egl_device_index(self):
         fake_ctx = MagicMock()
         with patch("ashen_core.renderer.sys.platform", "linux"), \
@@ -59,19 +103,114 @@ class LinuxBackendSelectionTests(unittest.TestCase):
             self.assertEqual(used, "egl")
             mock_gl.assert_called_once_with(require=330, backend="egl", device_index=0)
 
-    def test_encode_mp4_roundtrip_if_ffmpeg_present(self):
-        if not shutil.which("ffmpeg"):
+    def test_doctor_nvidia_llvmpipe_hint(self):
+        import io
+        import json
+        from contextlib import redirect_stdout
+        from ashen_core import cli
+
+        sw_dev = {"GL_RENDERER": "llvmpipe (LLVM 15.0.6, 256 bits)", "GL_VENDOR": "Mesa/X.org"}
+        hw_dev = {"GL_RENDERER": "NVIDIA L4/PCIe/SSE2", "GL_VENDOR": "NVIDIA Corporation"}
+        with patch("ashen_core.cli.shutil.which", return_value="/usr/bin/nvidia-smi"), \
+             patch("ashen_core.cli.os.path.exists", return_value=False):
+            hint = _nvidia_egl_hint(sw_dev, "egl", platform="linux")
+            self.assertIsNotNone(hint)
+            self.assertIn("10_nvidia.json", hint)
+            self.assertIn("llvmpipe", hint)
+            self.assertIsNone(_nvidia_egl_hint(hw_dev, "egl", platform="linux"))
+            self.assertIsNone(_nvidia_egl_hint(sw_dev, "default", platform="darwin"))
+
+            buf = io.StringIO()
+            with patch("ashen_core.cli.sys.platform", "linux"), redirect_stdout(buf):
+                rc = cli.main(["doctor"])
+            self.assertEqual(rc, 0)
+            payload = json.loads(buf.getvalue())
+            if "llvmpipe" in payload["device"].get("GL_RENDERER", "").lower():
+                self.assertIn("hint", payload)
+                self.assertIn("10_nvidia.json", payload["hint"])
+
+    def test_encode_mp4_preserves_bt709_colors_and_tags(self):
+        ffmpeg_exe = shutil.which("ffmpeg")
+        if not ffmpeg_exe:
             self.skipTest("ffmpeg not installed")
         with tempfile.TemporaryDirectory() as tmp:
             frames_dir = Path(tmp) / "frames"
+            target_rgb = np.array([200, 30, 0], dtype=np.uint8)
             for i in range(4):
-                img = np.full((64, 96, 3), i * 40, dtype=np.uint8)
+                img = np.broadcast_to(target_rgb, (64, 96, 3)).copy()
                 save_png(frames_dir / f"frame_{i:06d}.png", img)
             mp4 = Path(tmp) / "out.mp4"
-            result = encode_mp4(frames_dir, mp4, fps=24, count=4)
+            result = encode_mp4(frames_dir, mp4, fps=24, count=4, crf=10)
             self.assertEqual(result, mp4)
             self.assertTrue(mp4.is_file())
             self.assertGreater(mp4.stat().st_size, 0)
+
+            info = subprocess.run(
+                [ffmpeg_exe, "-hide_banner", "-i", str(mp4)],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                check=False,
+            ).stdout
+            self.assertIn("bt709", info.lower())
+
+            decoded_raw = subprocess.run(
+                [
+                    ffmpeg_exe, "-hide_banner", "-loglevel", "error",
+                    "-i", str(mp4),
+                    "-frames:v", "1",
+                    "-vf", "scale=in_color_matrix=bt709:in_range=tv:out_range=pc",
+                    "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1",
+                ],
+                stdout=subprocess.PIPE,
+                check=True,
+            ).stdout
+            decoded = np.frombuffer(decoded_raw, dtype=np.uint8).reshape(64, 96, 3)
+            center = decoded[32, 48].astype(int)
+            np.testing.assert_allclose(center, target_rgb.astype(int), atol=3)
+
+    def test_camera_roll_banking(self):
+        v0 = view_matrix((0, -5, 0), (0, 0, 0), roll=0.0)
+        v0_default = view_matrix((0, -5, 0), (0, 0, 0))
+        np.testing.assert_array_equal(v0, v0_default)
+
+        v90 = view_matrix((0, -5, 0), (0, 0, 0), roll=90.0)
+        rot = v90[:3, :3]
+        np.testing.assert_allclose(rot @ rot.T, np.eye(3), atol=1e-12)
+        self.assertAlmostEqual(float(np.linalg.det(rot)), 1.0, places=12)
+        # Looking along +Y with +90 deg right bank: new camera right points along -Z, camera up points along +X
+        np.testing.assert_allclose(rot[0], [0.0, 0.0, -1.0], atol=1e-12)
+        np.testing.assert_allclose(rot[1], [1.0, 0.0, 0.0], atol=1e-12)
+
+        cam = Camera.orbit((0, 0, 0), 5.0, -90.0, 0.0, fov=45.0, roll=15.0)
+        self.assertEqual(cam.roll, 15.0)
+        self.assertEqual(cam.matrix(16 / 9).shape, (4, 4))
+        with self.assertRaises(ValueError):
+            Camera.look_at((0, -5, 0), (0, 0, 0), roll=float("nan")).matrix(1.0)
+
+    def test_render_sequence_temporal_motion_blur_subframes(self):
+        with tempfile.TemporaryDirectory() as tmp, Renderer(96, 64, 256, samples=1) as renderer:
+            def moving_box(t):
+                sc = Scene(ambient=1.0, fog=0.0, zenith=(0, 0, 0), horizon=(0, 0, 0))
+                sc.add(box(0.8, 0.8, 0.8), Material("#ffffff", roughness=1.0), position=(-1.2 + 48.0 * t, 0.0, -0.4))
+                return sc, Camera.look_at((0, -4, 0), (0, 0, 0), fov=45)
+
+            sharp_dir = Path(tmp) / "sharp"
+            blur_dir = Path(tmp) / "blur"
+            render_sequence(renderer, moving_box, sharp_dir, count=1, fps=24, subframes=1)
+            render_sequence(renderer, moving_box, blur_dir, count=1, fps=24, subframes=8, shutter=0.8)
+
+            sharp = np.asarray(Image.open(sharp_dir / "frame_000000.png"))
+            blur = np.asarray(Image.open(blur_dir / "frame_000000.png"))
+            self.assertFalse(np.array_equal(sharp, blur))
+            mid_sharp = int(((sharp > 20) & (sharp < 235)).sum())
+            mid_blur = int(((blur > 20) & (blur < 235)).sum())
+            self.assertGreater(mid_blur, mid_sharp)
+
+            with self.assertRaises(ValueError):
+                render_sequence(renderer, moving_box, Path(tmp) / "bad1", count=1, fps=24, subframes=129)
+            with self.assertRaises(ValueError):
+                render_sequence(renderer, moving_box, Path(tmp) / "bad2", count=1, fps=24, subframes=2, shutter=0.0)
 
 
 if __name__ == "__main__":

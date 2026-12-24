@@ -35,7 +35,8 @@ def _create_context(require=330, backend=None, device_index=None):
 
     def _try(name):
         kwargs = {"require": require}
-        if name and name != "default":
+        # glcontext selects X11/GLX on Linux when backend is omitted and rejects backend="x11".
+        if name and name not in ("default", "x11"):
             kwargs["backend"] = name
         if name == "egl" and idx is not None:
             kwargs["device_index"] = idx
@@ -52,7 +53,7 @@ def _create_context(require=330, backend=None, device_index=None):
     # present, and finally OSMesa software fallback.
     candidates = ["egl"]
     if os.environ.get("DISPLAY"):
-        candidates.append("default")
+        candidates.append("x11")
     candidates.append("osmesa")
 
     errors = []
