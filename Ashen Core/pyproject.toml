@@ -1,13 +1,14 @@
 # Modified in 2026 by halthinks (ashen-engineX 0.2.0) from Ashen Core 0.1.0rc6:
-# bumped version to 0.2.0 and added bounded Python 3.10+ / setuptools compatibility ranges.
+# bumped version to 0.2.0, migrated to PEP 639 SPDX license metadata, and added Python 3.10+ compatibility ranges.
 [build-system]
-requires = ["setuptools>=68.0,<86"]
+requires = ["setuptools>=77.0,<86", "packaging>=24.2"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "ashen-core"
 version = "0.2.0"
-license = {text = "Apache-2.0 AND CC-BY-4.0"}
+license = "Apache-2.0 AND CC-BY-4.0"
+license-files = ["LICENSE.txt", "CC-BY-4.0.txt", "NOTICE", "NOTICES.md"]
 description = "A programmable offscreen OpenGL 3.3 PBR renderer for cinematic procedural and 3D mesh scenes"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -15,9 +16,6 @@ dependencies = ["numpy>=1.24,<3", "moderngl>=5.8,<6", "glcontext>=2.5,<4", "Pill
 
 [project.scripts]
 ashen = "ashen_core.cli:main"
-
-[tool.setuptools]
-license-files = ["LICENSE.txt", "CC-BY-4.0.txt", "NOTICE", "NOTICES.md"]
 
 [tool.setuptools.packages.find]
 where = ["src"]

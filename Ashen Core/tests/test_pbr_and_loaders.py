@@ -7,12 +7,16 @@ import unittest
 
 import numpy as np
 
+import io
+from PIL import Image
 from ashen_core import (
     Camera,
     Material,
     Renderer,
+    Mesh,
     Scene,
     Sun,
+    TextureMap,
     box,
     cylinder,
     load_glb,
@@ -163,6 +167,126 @@ class PbrAndLoaderTests(unittest.TestCase):
             self.assertEqual(len(frames), 2)
             self.assertTrue(all(p.is_file() for p in frames))
 
+
+    def test_load_glb_embedded_textures_and_normal_maps(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            # Left half pure red, right half pure blue baseColorTexture (16x16)
+            base_arr = np.zeros((16, 16, 3), dtype=np.uint8)
+            base_arr[:, :8] = [255, 20, 10]
+            base_arr[:, 8:] = [10, 40, 255]
+            base_buf = io.BytesIO()
+            Image.fromarray(base_arr, "RGB").save(base_buf, format="PNG")
+            base_png = base_buf.getvalue()
+
+            # Metallic-roughness texture: G=roughness (0.15 -> 38), B=metallic (0.9 -> 230)
+            mr_arr = np.zeros((8, 8, 3), dtype=np.uint8)
+            mr_arr[:, :, 1] = 38
+            mr_arr[:, :, 2] = 230
+            mr_buf = io.BytesIO()
+            Image.fromarray(mr_arr, "RGB").save(mr_buf, format="PNG")
+            mr_png = mr_buf.getvalue()
+
+            # Normal map with tilted normal on left half vs flat normal on right half
+            norm_arr = np.zeros((8, 8, 3), dtype=np.uint8)
+            norm_arr[:, :4] = [210, 128, 180]
+            norm_arr[:, 4:] = [128, 128, 255]
+            norm_buf = io.BytesIO()
+            Image.fromarray(norm_arr, "RGB").save(norm_buf, format="PNG")
+            norm_png = norm_buf.getvalue()
+
+            # Quad in glTF Y-up XZ/XY -> set y_up_to_z_up=False so quad lies in Z=0 plane facing +Z
+            positions = np.array([
+                [-1.0, -1.0, 0.0],
+                [1.0, -1.0, 0.0],
+                [1.0, 1.0, 0.0],
+                [-1.0, 1.0, 0.0],
+            ], dtype=np.float32)
+            normals = np.array([[0.0, 0.0, 1.0]] * 4, dtype=np.float32)
+            uvs = np.array([
+                [0.0, 1.0],
+                [1.0, 1.0],
+                [1.0, 0.0],
+                [0.0, 0.0],
+            ], dtype=np.float32)
+            indices = np.array([0, 1, 2, 0, 2, 3], dtype=np.uint16)
+
+            chunks_raw = [positions.tobytes(), normals.tobytes(), uvs.tobytes(), indices.tobytes(), base_png, mr_png, norm_png]
+            bvs = []
+            cursor = 0
+            padded_pieces = []
+            for piece in chunks_raw:
+                bvs.append({"buffer": 0, "byteOffset": cursor, "byteLength": len(piece)})
+                pad = (4 - len(piece) % 4) % 4
+                padded_pieces.append(piece + (b"\x00" * pad))
+                cursor += len(piece) + pad
+            bin_blob = b"".join(padded_pieces)
+
+            gltf = {
+                "asset": {"version": "2.0"},
+                "scene": 0,
+                "scenes": [{"nodes": [0]}],
+                "nodes": [{"mesh": 0}],
+                "meshes": [{
+                    "primitives": [{
+                        "attributes": {"POSITION": 0, "NORMAL": 1, "TEXCOORD_0": 2},
+                        "indices": 3,
+                        "material": 0,
+                    }]
+                }],
+                "images": [
+                    {"bufferView": 4, "mimeType": "image/png"},
+                    {"bufferView": 5, "mimeType": "image/png"},
+                    {"bufferView": 6, "mimeType": "image/png"},
+                ],
+                "textures": [{"source": 0}, {"source": 1}, {"source": 2}],
+                "materials": [{
+                    "pbrMetallicRoughness": {
+                        "baseColorTexture": {"index": 0},
+                        "metallicRoughnessTexture": {"index": 1},
+                    },
+                    "normalTexture": {"index": 2, "scale": 1.0},
+                }],
+                "bufferViews": bvs,
+                "accessors": [
+                    {"bufferView": 0, "componentType": 5126, "count": 4, "type": "VEC3"},
+                    {"bufferView": 1, "componentType": 5126, "count": 4, "type": "VEC3"},
+                    {"bufferView": 2, "componentType": 5126, "count": 4, "type": "VEC2"},
+                    {"bufferView": 3, "componentType": 5123, "count": 6, "type": "SCALAR"},
+                ],
+                "buffers": [{"byteLength": len(bin_blob)}],
+            }
+            jb = json.dumps(gltf).encode("utf-8")
+            jb += b" " * ((4 - len(jb) % 4) % 4)
+            glb_path = Path(tmp) / "textured_quad.glb"
+            glb_path.write_bytes(
+                struct.pack("<4sII", b"glTF", 2, 12 + 8 + len(jb) + 8 + len(bin_blob))
+                + struct.pack("<II", len(jb), 0x4E4F534A) + jb
+                + struct.pack("<II", len(bin_blob), 0x004E4942) + bin_blob
+            )
+
+            parts = load_glb(glb_path, y_up_to_z_up=False)
+            self.assertEqual(len(parts), 1)
+            mesh, mat = parts[0]
+            self.assertIsNotNone(mesh.uvs)
+            self.assertEqual(mesh.uvs.shape, (6, 2))
+            self.assertIsNotNone(mat.base_texture)
+            self.assertIsNotNone(mat.metallic_roughness_texture)
+            self.assertIsNotNone(mat.normal_texture)
+
+            scene = Scene(sun=Sun(direction=(0.3, -0.2, 0.9), power=3.0, color=(1.0, 1.0, 1.0)), ambient=0.5, fog=0.0, pbr=True)
+            scene.add_asset(parts)
+            # Also add an odd-width (17x13, 3-channel RGB) textured mesh to verify unpack alignment=1
+            odd_tex = TextureMap.from_array(np.full((13, 17, 3), [20, 240, 40], dtype=np.uint8))
+            quad_m = Mesh(mesh.positions, mesh.normals, mesh.uvs)
+            scene.add(quad_m, Material("#ffffff", roughness=0.5, base_texture=odd_tex), position=(0.0, 0.0, -2.0))
+
+            with Renderer(128, 128, shadow_size=256, samples=1) as renderer:
+                cam = Camera.look_at((0.0, -0.01, 2.4), (0.0, 0.0, 0.0), fov=45.0)
+                rgb = renderer.render(scene, cam)
+            left_px = rgb[64, 44]
+            right_px = rgb[64, 84]
+            self.assertGreater(int(left_px[0]), int(left_px[2]) + 40)
+            self.assertGreater(int(right_px[2]), int(right_px[0]) + 40)
 
 if __name__ == "__main__":
     unittest.main()

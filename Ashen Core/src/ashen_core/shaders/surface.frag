@@ -1,7 +1,8 @@
 #version 330
-// Modified in 2026 by halthinks (ashen-engineX 0.2.0) from Ashen Core 0.1.0rc6: added Cook-Torrance GGX PBR, clearcoat, emissive, studio softbox IBL, grain micro-normals, and ACES filmic tone mapping.
+// Modified in 2026 by halthinks (ashen-engineX 0.2.0) from Ashen Core 0.1.0rc6: added Cook-Torrance GGX PBR, clearcoat, emissive, glTF 2.0 PBR/cotangent-normal textures, studio softbox IBL, and ACES filmic tone mapping.
 in vec3 world_pos;
 in vec3 world_normal;
+in vec2 tex_uv;
 in vec3 albedo;
 in vec3 material;
 in float reflectivity;
@@ -14,6 +15,12 @@ uniform vec2 viewport_px;
 centroid in vec4 light_clip;
 uniform sampler2D caster_slope_map;
 uniform sampler2D shadow_map;
+uniform sampler2D base_color_map;
+uniform sampler2D metallic_roughness_map;
+uniform sampler2D normal_map;
+uniform sampler2D emissive_map;
+uniform ivec4 tex_flags;
+uniform float normal_scale;
 uniform vec3 light_dir, light_color, eye, horizon;
 uniform float power, ambient, fog_density;
 uniform bool shadows_on;
@@ -28,6 +35,32 @@ const float PI = 3.14159265359;
 vec3 safe_normalize(vec3 x, vec3 fallback) {
     float len2 = dot(x, x);
     return len2 > 1e-12 ? x * inversesqrt(len2) : fallback;
+}
+
+vec3 srgb_to_linear(vec3 c) {
+    vec3 clamped = clamp(c, vec3(0.0), vec3(1.0));
+    vec3 lo = clamped / 12.92;
+    vec3 hi = pow((clamped + 0.055) / 1.055, vec3(2.4));
+    return mix(lo, hi, step(vec3(0.04045), clamped));
+}
+
+vec3 perturb_normal_cotangent(vec3 n, vec3 p, vec2 uv, vec3 map_ts, float scale) {
+    vec3 dp1 = dFdx(p);
+    vec3 dp2 = dFdy(p);
+    vec2 duv1 = dFdx(uv);
+    vec2 duv2 = dFdy(uv);
+    vec3 dp2perp = cross(dp2, n);
+    vec3 dp1perp = cross(n, dp1);
+    vec3 t = dp2perp * duv1.x + dp1perp * duv2.x;
+    vec3 b = dp2perp * duv1.y + dp1perp * duv2.y;
+    float max_len2 = max(dot(t, t), dot(b, b));
+    if (max_len2 <= 1e-12 || any(isnan(t)) || any(isnan(b))) {
+        return n;
+    }
+    float invmax = inversesqrt(max_len2);
+    mat3 tbn = mat3(t * invmax, b * invmax, n);
+    vec3 ts = vec3(map_ts.xy * scale, max(map_ts.z, 1e-3));
+    return safe_normalize(tbn * ts, n);
 }
 
 float grain(vec3 p) {
@@ -171,25 +204,38 @@ void main() {
     float lit = visibility();
     if (mirror_pass && (world_pos.z < plane_z + .002 || reflectivity > 0.0)) discard;
     vec3 n = safe_normalize(world_normal, vec3(0.0, 0.0, 1.0));
+    if (tex_flags.z != 0) {
+        vec3 map_rgb = texture(normal_map, tex_uv).rgb;
+        vec3 map_ts = vec3(map_rgb.x * 2.0 - 1.0, -(map_rgb.y * 2.0 - 1.0), map_rgb.z * 2.0 - 1.0);
+        n = perturb_normal_cotangent(n, world_pos, tex_uv, map_ts, normal_scale);
+    }
     vec3 v = safe_normalize(eye - world_pos, n);
-    float variation = material.z * (.55 * (grain(world_pos * 2.5) - .5) + .38 * (grain(world_pos * 18.0) - .5));
-    vec3 base = max(albedo * (1.0 + variation), vec3(0.0));
+    vec3 tex_base = tex_flags.x != 0 ? srgb_to_linear(texture(base_color_map, tex_uv).rgb) : vec3(1.0);
+    vec3 mat_props = material;
+    if (tex_flags.y != 0) {
+        vec4 mr_sample = texture(metallic_roughness_map, tex_uv);
+        mat_props.x = clamp(mat_props.x * mr_sample.g, 0.0, 1.0);
+        mat_props.y = clamp(mat_props.y * mr_sample.b, 0.0, 1.0);
+    }
+    vec3 emissive_term = emissive_rgb * (tex_flags.w != 0 ? srgb_to_linear(texture(emissive_map, tex_uv).rgb) : vec3(1.0));
+    float variation = mat_props.z * (.55 * (grain(world_pos * 2.5) - .5) + .38 * (grain(world_pos * 18.0) - .5));
+    vec3 base = max(albedo * tex_base * (1.0 + variation), vec3(0.0));
 
     vec3 rgb;
     if (!pbr_enabled) {
         float nl = max(dot(n, light_dir), 0.0);
         vec3 sky = mix(vec3(.50, .43, .39), vec3(.81, .94, 1.13), .5 + .5 * n.z);
         vec3 half_angle = safe_normalize(light_dir + v, n);
-        float shine = pow(max(dot(n, half_angle), 0.0), mix(170.0, 5.0, material.x * material.x));
-        vec3 spec = mix(vec3(.055), base, material.y) * (1.0 - .72 * material.x) * shine;
+        float shine = pow(max(dot(n, half_angle), 0.0), mix(170.0, 5.0, mat_props.x * mat_props.x));
+        vec3 spec = mix(vec3(.055), base, mat_props.y) * (1.0 - .72 * mat_props.x) * shine;
         float rim = pow(clamp(1.0 - max(dot(n, v), 0.0), 0.0, 1.0), 3.0);
         vec3 radiance = ambient * sky * base + lit * power * light_color * (base * nl + spec * nl * 2.8);
-        radiance += material.y * (.08 + .28 * rim) * sky * base;
-        radiance += emissive_rgb;
+        radiance += mat_props.y * (.08 + .28 * rim) * sky * base;
+        radiance += emissive_term;
         rgb = pow(1.0 - exp(-max(radiance, vec3(0.0))), vec3(1.0 / 2.2));
     } else {
         // Subtle procedural micro-normal perturbation driven by grain
-        if (material.z > 0.01) {
+        if (mat_props.z > 0.01) {
             float eps = 0.015;
             vec3 p_scaled = world_pos * 24.0;
             float g0 = grain(p_scaled);
@@ -198,11 +244,11 @@ void main() {
                 grain(p_scaled + vec3(0.0, eps, 0.0)) - g0,
                 grain(p_scaled + vec3(0.0, 0.0, eps)) - g0
             ) / eps;
-            n = safe_normalize(n - grad * material.z * 0.035, n);
+            n = safe_normalize(n - grad * mat_props.z * 0.035, n);
         }
 
-        float roughness = clamp(material.x, 0.045, 0.99);
-        float metallic = clamp(material.y, 0.0, 1.0);
+        float roughness = clamp(mat_props.x, 0.045, 0.99);
+        float metallic = clamp(mat_props.y, 0.0, 1.0);
         float ndv = max(dot(n, v), 1e-4);
         vec3 r = reflect(-v, n);
 
@@ -227,7 +273,7 @@ void main() {
             ibl = ibl * (1.0 - coat_f) + coat_f * coat_env * max(ambient * 1.35, 0.25);
         }
 
-        radiance += ibl + emissive_rgb;
+        radiance += ibl + emissive_term;
         vec3 mapped = aces_filmic(max(radiance * exposure, vec3(0.0)));
         rgb = pow(mapped, vec3(1.0 / 2.2));
     }

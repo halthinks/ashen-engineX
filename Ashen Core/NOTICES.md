@@ -13,9 +13,9 @@ The Apache License, Version 2.0 applies to Nick’s eligible original contributi
 Modified in 2026 by `halthinks` ([halthinks/ashen-engineX](https://github.com/halthinks/ashen-engineX)) from Ashen Core `0.1.0rc6` under the Apache License, Version 2.0:
 
 - Headless Linux OpenGL 3.3 context auto-selection (`egl`, `x11`, `osmesa`) and GPU `device_index` routing in `renderer.py` and `cli.py`, plus Python 3.10+ portability across `pyproject.toml`, `first_shot.py`, `safe_setup.py`, and `watch.py`.
-- FFmpeg H.264 MP4 video encoding (`encode_mp4`, `ashen encode`, `ashen sequence --mp4`) in `output.py` and `cli.py`.
+- BT.709 / FFmpeg 8 H.264, HEVC (`hvc1`), and 10-bit ProRes 422 video encoding and zero-PNG direct pipe streaming (`render_video`, `encode_mp4`, `ashen stream`, `ashen encode`, `ashen sequence --mp4 --no-pngs`) in `output.py` and `cli.py`.
 - Optional Cook-Torrance GGX physically based shading (`Scene(pbr=True)`), clearcoat and emissive material channels, studio softbox IBL, opposing fill light, and ACES filmic tone mapping in `scene.py`, `renderer.py`, `shaders/surface.vert`, and `shaders/surface.frag`.
-- Native Wavefront OBJ, binary/ASCII STL, and binary glTF 2.0 (`.glb`) 3D asset loaders in `loaders.py` (`load_obj`, `load_stl`, `load_glb`, and `Scene.add_asset`).
+- Native Wavefront OBJ, binary/ASCII STL, and binary glTF 2.0 (`.glb`) 3D asset and embedded PBR/cotangent-normal texture loaders in `loaders.py` (`load_obj`, `load_stl`, `load_glb`, `TextureMap`, and `Scene.add_asset`), plus PEP 639 SPDX packaging metadata.
 
 All fifteen CC BY 4.0 teaching illustrations by Nick (`pictures/*.jpg` and `src/ashen_core/docs/pictures/*.jpg`) remain unmodified.
 

@@ -30,6 +30,7 @@ from ashen_core import (
     load_obj,
     load_stl,
     render_sequence,
+    render_video,
     ring,
     save_png,
 )
@@ -95,6 +96,7 @@ def main() -> None:
     parser.add_argument("--shadow-size", type=int, default=2048)
     parser.add_argument("--still", action="store_true", help="Render 1 look-dev still PNG")
     parser.add_argument("--flight", action="store_true", help="Render a full video orbit flight")
+    parser.add_argument("--stream", action="store_true", help="Stream --flight frames directly to FFmpeg without intermediate PNGs")
     parser.add_argument("--codec", default="h264", choices=("h264", "h264_nvenc", "hevc", "hevc_nvenc", "prores"), help="Video codec for --flight")
     parser.add_argument("--fps", type=int, default=24)
     parser.add_argument("--seconds", type=float, default=6.0)
@@ -135,10 +137,13 @@ def main() -> None:
                 cam = Camera.orbit((0.0, 0.0, 1.05), radius=rad, azimuth=az, elevation=el, fov=36.0)
                 return scene, cam
 
-            render_sequence(renderer, _frame_at, frames_dir, total_frames, fps=args.fps)
             ext = ".mov" if args.codec == "prores" else ".mp4"
             vid_path = out_dir / f"pbr_studio_flight{ext}"
-            encode_mp4(frames_dir, vid_path, fps=args.fps, codec=args.codec, crf=17, overwrite=True)
+            if args.stream:
+                render_video(renderer, _frame_at, vid_path, total_frames, fps=args.fps, codec=args.codec, crf=17, overwrite=True)
+            else:
+                render_sequence(renderer, _frame_at, frames_dir, total_frames, fps=args.fps)
+                encode_mp4(frames_dir, vid_path, fps=args.fps, codec=args.codec, crf=17, overwrite=True)
             print(f"Saved flight -> {vid_path}")
 
 

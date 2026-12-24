@@ -16,6 +16,7 @@ from ashen_core import (
     Renderer,
     Scene,
     Sun,
+    TextureMap,
     box,
     cylinder,
     encode_mp4,
@@ -186,6 +187,64 @@ class ParserHardeningTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 load_stl(nan_stl)
 
+
+    def test_glb_rejects_external_image_uris_oversized_textures_and_bad_texcoords(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pos = np.array([[0, 0, 0], [1, 0, 0], [0, 1, 0]], dtype=np.float32).tobytes()
+            ext_uri = Path(tmp) / "ext_uri.glb"
+            ext_uri.write_bytes(_pack_glb({
+                "asset": {"version": "2.0"},
+                "scene": 0, "scenes": [{"nodes": [0]}], "nodes": [{"mesh": 0}],
+                "images": [{"uri": "https://evil.example/steal.png"}],
+                "textures": [{"source": 0}],
+                "materials": [{"pbrMetallicRoughness": {"baseColorTexture": {"index": 0}}}],
+                "meshes": [{"primitives": [{"attributes": {"POSITION": 0}, "material": 0}]}],
+                "bufferViews": [{"buffer": 0, "byteOffset": 0, "byteLength": len(pos)}],
+                "accessors": [{"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3"}],
+            }, pos))
+            with self.assertRaisesRegex(ValueError, "External image URIs"):
+                load_glb(ext_uri)
+
+            local_uri = Path(tmp) / "local_uri.glb"
+            local_uri.write_bytes(_pack_glb({
+                "asset": {"version": "2.0"},
+                "scene": 0, "scenes": [{"nodes": [0]}], "nodes": [{"mesh": 0}],
+                "images": [{"uri": "../../../etc/passwd"}],
+                "textures": [{"source": 0}],
+                "materials": [{"pbrMetallicRoughness": {"baseColorTexture": {"index": 0}}}],
+                "meshes": [{"primitives": [{"attributes": {"POSITION": 0}, "material": 0}]}],
+                "bufferViews": [{"buffer": 0, "byteOffset": 0, "byteLength": len(pos)}],
+                "accessors": [{"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3"}],
+            }, pos))
+            with self.assertRaisesRegex(ValueError, "External image URIs"):
+                load_glb(local_uri)
+
+            # Craft minimal PNG IHDR with 8192x8192 (> 4096 cap) without allocating 8192^2 pixels
+            import zlib
+            ihdr_data = struct.pack(">IIBBBBB", 8192, 8192, 8, 2, 0, 0, 0)
+            ihdr_chunk = struct.pack(">I", 13) + b"IHDR" + ihdr_data + struct.pack(">I", zlib.crc32(b"IHDR" + ihdr_data) & 0xFFFFFFFF)
+            iend_chunk = struct.pack(">I", 0) + b"IEND" + struct.pack(">I", zlib.crc32(b"IEND") & 0xFFFFFFFF)
+            fake_huge_png = b"\x89PNG\r\n\x1a\n" + ihdr_chunk + iend_chunk
+            blob = pos + fake_huge_png
+            bomb_glb = Path(tmp) / "bomb.glb"
+            bomb_glb.write_bytes(_pack_glb({
+                "asset": {"version": "2.0"},
+                "scene": 0, "scenes": [{"nodes": [0]}], "nodes": [{"mesh": 0}],
+                "images": [{"bufferView": 1, "mimeType": "image/png"}],
+                "textures": [{"source": 0}],
+                "materials": [{"pbrMetallicRoughness": {"baseColorTexture": {"index": 0}}}],
+                "meshes": [{"primitives": [{"attributes": {"POSITION": 0}, "material": 0}]}],
+                "bufferViews": [
+                    {"buffer": 0, "byteOffset": 0, "byteLength": len(pos)},
+                    {"buffer": 0, "byteOffset": len(pos), "byteLength": len(fake_huge_png)},
+                ],
+                "accessors": [{"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3"}],
+            }, blob))
+            with self.assertRaises(ValueError):
+                load_glb(bomb_glb)
+
+            with self.assertRaises(ValueError):
+                TextureMap(5000, 16, 3, b"\x00" * (5000 * 16 * 3))
 
 class RendererAndPipelineHardeningTests(unittest.TestCase):
     def test_renderer_geometry_and_backend_guards(self):

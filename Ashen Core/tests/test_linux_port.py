@@ -10,7 +10,7 @@ from unittest.mock import MagicMock, patch
 import numpy as np
 from PIL import Image
 
-from ashen_core import Camera, Material, Renderer, Scene, box, encode_mp4, render_sequence, save_png
+from ashen_core import Camera, Material, Renderer, Scene, box, encode_mp4, render_sequence, render_video, save_png
 from ashen_core.cli import _nvidia_egl_hint
 from ashen_core.renderer import _create_context, _parse_device_index
 from ashen_core.scene import view_matrix
@@ -311,7 +311,7 @@ class LinuxBackendSelectionTests(unittest.TestCase):
     def test_encode_nvenc_command_construction_and_codec_validation(self):
         with tempfile.TemporaryDirectory() as tmp:
             frames_dir = Path(tmp) / "frames"
-            save_png(frames_dir / "frame_000000.png", np.zeros((32, 32, 3), dtype=np.uint8))
+            save_png(frames_dir / "frame_000000.png\", np.zeros((32, 32, 3), dtype=np.uint8))" if False else "frame_000000.png", np.zeros((32, 32, 3), dtype=np.uint8))
 
             with self.assertRaises(ValueError):
                 encode_mp4(frames_dir, Path(tmp) / "bad.mp4", codec="vp9_unknown")
@@ -333,6 +333,56 @@ class LinuxBackendSelectionTests(unittest.TestCase):
                 self.assertIn("h264_nvenc", cmd_h264)
                 self.assertIn("p4", cmd_h264)
 
+
+    def test_render_video_zero_png_pipe_and_cli_stream(self):
+        ffmpeg_exe = shutil.which("ffmpeg")
+        if not ffmpeg_exe:
+            self.skipTest("ffmpeg not installed")
+        from ashen_core import cli
+
+        target_rgb = (200, 30, 0)
+        with tempfile.TemporaryDirectory() as tmp:
+            with Renderer(96, 64, 256, samples=1) as renderer:
+                def solid_frame(t):
+                    # Flat unlit sky scene with exact sRGB horizon=zenith color
+                    c = tuple(v / 255.0 for v in target_rgb)
+                    sc = Scene(ambient=1.0, fog=0.0, zenith=c, horizon=c)
+                    return sc, Camera.look_at((0, -4, 0), (0, 0, 0), fov=45)
+
+                mp4_path = Path(tmp) / "streamed.mp4"
+                out = render_video(renderer, solid_frame, mp4_path, count=4, fps=24, subframes=2, shutter=0.5, codec="h264", crf=10)
+                self.assertEqual(out, mp4_path)
+                self.assertTrue(mp4_path.is_file())
+                self.assertEqual(list(Path(tmp).glob("*.png")), [])
+
+                mov_path = Path(tmp) / "streamed_prores.mov"
+                render_video(renderer, solid_frame, mov_path, count=3, fps=24, codec="prores")
+                self.assertTrue(mov_path.is_file())
+
+            decoded_raw = subprocess.run(
+                [
+                    ffmpeg_exe, "-hide_banner", "-loglevel", "error",
+                    "-i", str(mp4_path),
+                    "-frames:v", "1",
+                    "-vf", "scale=in_color_matrix=bt709:in_range=tv:out_range=pc",
+                    "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1",
+                ],
+                stdout=subprocess.PIPE,
+                check=True,
+            ).stdout
+            decoded = np.frombuffer(decoded_raw, dtype=np.uint8).reshape(64, 96, 3)
+            np.testing.assert_allclose(decoded[32, 48].astype(int), np.array(target_rgb), atol=3)
+
+            cli_mp4 = Path(tmp) / "cli_stream.mp4"
+            rc = cli.main(["stream", "colonnade", "--width", "96", "--height", "64", "--frames", "3", "--codec", "hevc", "--output", str(cli_mp4)])
+            self.assertEqual(rc, 0)
+            self.assertTrue(cli_mp4.is_file())
+
+            cli_seq_nopng = Path(tmp) / "cli_nopng.mp4"
+            rc2 = cli.main(["sequence", "colonnade", "--width", "96", "--height", "64", "--frames", "2", "--no-pngs", "--mp4", str(cli_seq_nopng)])
+            self.assertEqual(rc2, 0)
+            self.assertTrue(cli_seq_nopng.is_file())
+            self.assertEqual(list(Path(tmp).glob("*.png")), [])
 
 if __name__ == "__main__":
     unittest.main()

@@ -96,7 +96,7 @@ All runs below were executed end-to-end on headless Linux via OpenGL 3.3 EGL:
 | **Linux Workstation (Blackwell)** | NVIDIA RTX PRO 6000 Blackwell (`97,887 MiB` VRAM, driver `595.112.07`) | Instanced 3D hardware odyssey (`20,212` instanced primitives: `17,487` cubes + `2,725` cylinders) + HEVC NVENC + stereo AAC mux | `7680×4320` @ `24 fps` (`4,320` frames = `180.00s`) | **`9.08 fps`** (`301.25 MP/s`), `476.0s` render + `10.0s` mux = **`486.0s`**, `2,513.20 MiB` (`117.12 Mbps`) |
 | **Google Colab L4** | NVIDIA L4 (`GL_VERSION 3.3.0 NVIDIA 580.82.07`, `GL_MAX_SAMPLES 64`) | 4 × 30s 8K hardware & multiphysics demos (HEVC) | `7680×4320` @ `24 fps` (`720` frames = `30.0s` each) | All 4 MP4s (`185.4–235.1 MB`, `51.8–65.7 Mbps`) + 4 × 8K hero PNGs SHA-256 verified |
 | **Google Colab L4** | NVIDIA L4 (fresh `main` clone) | `ashen doctor` + `24/24` unit & integrity tests (pre-PBR baseline) + 5s `1080p` procedural flyover (`4×` MSAA, `2048` shadow map) | `1920×1080` @ `24 fps` (`120` frames = `5.0s`) | Tests `24/24` in `1.71s`; render `31.50s` + H.264 encode `3.90s` (`35.4s` total, `4.47 MB`) |
-| **Headless Debian Linux** | Mesa EGL `llvmpipe` (CPU-only) | `ashen doctor` + full test suite | `shadow_changed_pixels: 1416` | **`46/46` passing** (`37/37` `tests/`, `3/3` `test_ordered.py`, `6/6` `test_first_shot.py`) |
+| **Headless Debian Linux** | Mesa EGL `llvmpipe` (CPU-only) | `ashen doctor` + full test suite | `shadow_changed_pixels: 1416` | **`49/49` passing** (`40/40` `tests/`, `3/3` `test_ordered.py`, `6/6` `test_first_shot.py`) |
 
 ## Running tests
 

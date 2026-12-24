@@ -1,5 +1,5 @@
 # Modified in 2026 by halthinks (ashen-engineX 0.2.0) from Ashen Core 0.1.0rc6:
-# added --version, --backend, --device-index, NVIDIA EGL hints, sequence --subframes/--mp4/--codec/--crf, and encode subcommand.
+# added --version, --backend, --device-index, NVIDIA EGL hints, stream/encode subcommands, and sequence --subframes/--mp4/--no-pngs/--codec/--crf.
 """Console entry point for the installed renderer."""
 import argparse
 import json
@@ -12,7 +12,7 @@ import sys
 import moderngl
 import numpy as np
 
-from . import __version__, Camera, Renderer, Sun, encode_mp4, render_sequence, save_png
+from . import __version__, Camera, Renderer, Sun, encode_mp4, render_sequence, render_video, save_png
 from .examples import SCENES
 
 _SOFTWARE_RENDERERS = ("llvmpipe", "softpipe", "swrast", "lavapipe", "swiftshader")
@@ -61,12 +61,12 @@ def main(argv=None):
     doc_cmd = sub.add_parser("doctor", help="compile shaders, render a lit scene and verify shadow readback")
     _add_gl_args(doc_cmd)
 
-    for name in ("render", "sequence"):
+    for name in ("render", "sequence", "stream"):
         cmd = sub.add_parser(name)
         cmd.add_argument("scene", choices=sorted(SCENES))
         cmd.add_argument("--width", type=int, default=1280)
         cmd.add_argument("--height", type=int, default=720)
-        cmd.add_argument("--output", type=Path, required=True)
+        cmd.add_argument("--output", type=Path, required=(name != "sequence"))
         cmd.add_argument("--view", choices=("main", "alternate"), default="main")
         cmd.add_argument("--light", choices=("original", "east"), default="original")
         _add_gl_args(cmd)
@@ -78,9 +78,13 @@ def main(argv=None):
             cmd.add_argument("--start", type=int, default=0)
             cmd.add_argument("--subframes", type=int, default=1, help="temporal motion-blur subframes per frame (1..128)")
             cmd.add_argument("--shutter", type=float, default=0.5, help="shutter fraction in (0, 1] when --subframes > 1")
-            cmd.add_argument("--mp4", type=Path, default=None, help="optional video output path (.mp4 for H.264/HEVC or .mov for ProRes 422)")
-            cmd.add_argument("--codec", default="h264", choices=_CLI_CODECS, help="video codec for --mp4 (h264, h264_nvenc, hevc, hevc_nvenc, prores)")
+            cmd.add_argument("--codec", default="h264", choices=_CLI_CODECS, help="video codec (h264, h264_nvenc, hevc, hevc_nvenc, prores)")
             cmd.add_argument("--crf", type=int, default=17, help="ffmpeg CRF/CQ quality (lower is sharper)")
+            cmd.add_argument("--preset", default="medium", choices=_CLI_PRESETS)
+            cmd.add_argument("--overwrite", action="store_true")
+            if name == "sequence":
+                cmd.add_argument("--mp4", type=Path, default=None, help="optional video output path (.mp4 for H.264/HEVC or .mov for ProRes 422)")
+                cmd.add_argument("--no-pngs", action="store_true", help="stream frames directly into --mp4 without writing intermediate PNGs")
 
     enc_cmd = sub.add_parser("encode", help="encode an existing frame_%06d.png folder to BT.709 H.264/HEVC (.mp4) or 10-bit ProRes 422 (.mov)")
     enc_cmd.add_argument("--input", type=Path, required=True, help="directory containing frame_XXXXXX.png")
@@ -143,17 +147,23 @@ def main(argv=None):
                 camera = Camera.orbit(camera.target, float(np.linalg.norm(delta)), 26, 24, camera.fov)
             return scene, camera
 
-        if args.command == "sequence":
+        if args.command in ("sequence", "stream"):
             if args.frames < 1 or args.start < 0 or not math.isfinite(args.fps) or args.fps <= 0:
-                raise ValueError("sequence requires --frames >= 1, --start >= 0, and finite --fps > 0")
+                raise ValueError(f"{args.command} requires --frames >= 1, --start >= 0, and finite --fps > 0")
             if not (1 <= args.subframes <= 128) or not math.isfinite(args.shutter) or not (0.0 < args.shutter <= 1.0):
-                raise ValueError("sequence requires --subframes in 1..128 and --shutter in (0, 1]")
-            if args.mp4 is not None:
+                raise ValueError(f"{args.command} requires --subframes in 1..128 and --shutter in (0, 1]")
+            if args.command == "sequence":
+                if args.no_pngs and args.mp4 is None:
+                    raise ValueError("sequence --no-pngs requires --mp4")
+                if not args.no_pngs and args.output is None:
+                    raise ValueError("sequence requires --output directory unless --no-pngs is set with --mp4")
+            wants_video = args.command == "stream" or args.mp4 is not None
+            if wants_video:
                 if args.codec == "prores":
                     if args.width <= 0 or args.height <= 0 or (args.width % 2) != 0:
-                        raise ValueError("sequence --codec prores requires positive even --width and positive --height")
+                        raise ValueError(f"{args.command} --codec prores requires positive even --width and positive --height")
                 elif args.width <= 0 or args.height <= 0 or (args.width % 2) != 0 or (args.height % 2) != 0:
-                    raise ValueError("sequence --mp4 requires positive even --width and --height")
+                    raise ValueError(f"{args.command} video encoding requires positive even --width and --height")
                 if not (0 <= args.crf <= 51):
                     raise ValueError("--crf must be between 0 and 51")
 
@@ -161,6 +171,22 @@ def main(argv=None):
             if args.command == "render":
                 scene, camera = frame(args.time)
                 save_png(args.output, renderer.render(scene, camera))
+            elif args.command == "stream" or args.no_pngs:
+                target_video = args.output if args.command == "stream" else args.mp4
+                render_video(
+                    renderer,
+                    frame,
+                    target_video,
+                    args.frames,
+                    args.fps,
+                    args.start,
+                    subframes=args.subframes,
+                    shutter=args.shutter,
+                    codec=args.codec,
+                    crf=args.crf,
+                    preset=args.preset,
+                    overwrite=args.overwrite,
+                )
             else:
                 render_sequence(
                     renderer,
@@ -181,6 +207,8 @@ def main(argv=None):
                         count=args.frames,
                         codec=args.codec,
                         crf=args.crf,
+                        preset=args.preset,
+                        overwrite=args.overwrite,
                     )
         return 0
     except (OSError, ValueError, RuntimeError, moderngl.Error) as exc:
