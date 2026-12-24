@@ -212,6 +212,127 @@ class LinuxBackendSelectionTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 render_sequence(renderer, moving_box, Path(tmp) / "bad2", count=1, fps=24, subframes=2, shutter=0.0)
 
+    def test_encode_hevc_hvc1_bt709_roundtrip_and_cli(self):
+        from ashen_core import cli
+
+        ffmpeg_exe = shutil.which("ffmpeg")
+        if not ffmpeg_exe:
+            self.skipTest("ffmpeg not installed")
+        encoders = subprocess.run(
+            [ffmpeg_exe, "-hide_banner", "-encoders"],
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, check=False,
+        ).stdout
+        if "libx265" not in encoders:
+            self.skipTest("libx265 not enabled in ffmpeg")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            frames_dir = Path(tmp) / "frames"
+            target_rgb = np.array([200, 30, 0], dtype=np.uint8)
+            for i in range(4):
+                save_png(frames_dir / f"frame_{i:06d}.png", np.broadcast_to(target_rgb, (64, 96, 3)).copy())
+            hevc_mp4 = Path(tmp) / "out_hevc.mp4"
+            import io
+            from contextlib import redirect_stdout
+            with redirect_stdout(io.StringIO()):
+                rc = cli.main(["encode", "--input", str(frames_dir), "--output", str(hevc_mp4), "--codec", "hevc", "--crf", "12"])
+            self.assertEqual(rc, 0)
+            self.assertTrue(hevc_mp4.is_file())
+
+            info = subprocess.run(
+                [ffmpeg_exe, "-hide_banner", "-i", str(hevc_mp4)],
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, check=False,
+            ).stdout.lower()
+            self.assertIn("hevc", info)
+            self.assertIn("hvc1", info)
+            self.assertIn("bt709", info)
+
+            decoded_raw = subprocess.run(
+                [
+                    ffmpeg_exe, "-hide_banner", "-loglevel", "error",
+                    "-i", str(hevc_mp4), "-frames:v", "1",
+                    "-vf", "scale=in_color_matrix=bt709:in_range=tv:out_range=pc",
+                    "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1",
+                ],
+                stdout=subprocess.PIPE, check=True,
+            ).stdout
+            decoded = np.frombuffer(decoded_raw, dtype=np.uint8).reshape(64, 96, 3)
+            np.testing.assert_allclose(decoded[32, 48].astype(int), target_rgb.astype(int), atol=3)
+
+    def test_encode_prores_422_10bit_bt709_roundtrip_and_cli(self):
+        from ashen_core import cli
+
+        ffmpeg_exe = shutil.which("ffmpeg")
+        if not ffmpeg_exe:
+            self.skipTest("ffmpeg not installed")
+        encoders = subprocess.run(
+            [ffmpeg_exe, "-hide_banner", "-encoders"],
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, check=False,
+        ).stdout
+        if "prores_ks" not in encoders:
+            self.skipTest("prores_ks not enabled in ffmpeg")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            frames_dir = Path(tmp) / "frames"
+            target_rgb = np.array([200, 30, 0], dtype=np.uint8)
+            for i in range(4):
+                save_png(frames_dir / f"frame_{i:06d}.png", np.broadcast_to(target_rgb, (64, 96, 3)).copy())
+
+            with self.assertRaises(ValueError):
+                encode_mp4(frames_dir, Path(tmp) / "wrong_ext.mp4", codec="prores")
+
+            mov = Path(tmp) / "out_prores.mov"
+            import io
+            from contextlib import redirect_stdout
+            with redirect_stdout(io.StringIO()):
+                rc = cli.main(["encode", "--input", str(frames_dir), "--output", str(mov), "--codec", "prores"])
+            self.assertEqual(rc, 0)
+            self.assertTrue(mov.is_file())
+
+            info = subprocess.run(
+                [ffmpeg_exe, "-hide_banner", "-i", str(mov)],
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, check=False,
+            ).stdout.lower()
+            self.assertIn("prores", info)
+            self.assertIn("yuv422p10le", info)
+            self.assertIn("bt709", info)
+
+            decoded_raw = subprocess.run(
+                [
+                    ffmpeg_exe, "-hide_banner", "-loglevel", "error",
+                    "-i", str(mov), "-frames:v", "1",
+                    "-vf", "scale=in_color_matrix=bt709:in_range=tv:out_range=pc",
+                    "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1",
+                ],
+                stdout=subprocess.PIPE, check=True,
+            ).stdout
+            decoded = np.frombuffer(decoded_raw, dtype=np.uint8).reshape(64, 96, 3)
+            np.testing.assert_allclose(decoded[32, 48].astype(int), target_rgb.astype(int), atol=3)
+
+    def test_encode_nvenc_command_construction_and_codec_validation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            frames_dir = Path(tmp) / "frames"
+            save_png(frames_dir / "frame_000000.png", np.zeros((32, 32, 3), dtype=np.uint8))
+
+            with self.assertRaises(ValueError):
+                encode_mp4(frames_dir, Path(tmp) / "bad.mp4", codec="vp9_unknown")
+            with self.assertRaises(ValueError):
+                encode_mp4(frames_dir, Path(tmp) / "bad.mov", codec="hevc")
+
+            fake_proc = MagicMock(returncode=0, stdout="", stderr="")
+            with patch("ashen_core.output.shutil.which", return_value="/usr/bin/ffmpeg"), \
+                 patch("ashen_core.output.subprocess.run", return_value=fake_proc) as mock_run:
+                encode_mp4(frames_dir, Path(tmp) / "nv_hevc.mp4", codec="hevc_nvenc", preset="slow", crf=19)
+                cmd_hevc = mock_run.call_args[0][0]
+                self.assertIn("hevc_nvenc", cmd_hevc)
+                self.assertIn("p5", cmd_hevc)
+                self.assertIn("hvc1", cmd_hevc)
+                self.assertIn("bt709", cmd_hevc)
+
+                encode_mp4(frames_dir, Path(tmp) / "nv_h264.mp4", codec="h264_nvenc", preset="p4", crf=18)
+                cmd_h264 = mock_run.call_args[0][0]
+                self.assertIn("h264_nvenc", cmd_h264)
+                self.assertIn("p4", cmd_h264)
+
 
 if __name__ == "__main__":
     unittest.main()

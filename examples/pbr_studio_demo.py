@@ -94,7 +94,8 @@ def main() -> None:
     parser.add_argument("--samples", type=int, default=4, choices=(1, 2, 4))
     parser.add_argument("--shadow-size", type=int, default=2048)
     parser.add_argument("--still", action="store_true", help="Render 1 look-dev still PNG")
-    parser.add_argument("--flight", action="store_true", help="Render a full MP4 orbit flight")
+    parser.add_argument("--flight", action="store_true", help="Render a full video orbit flight")
+    parser.add_argument("--codec", default="h264", choices=("h264", "h264_nvenc", "hevc", "hevc_nvenc", "prores"), help="Video codec for --flight")
     parser.add_argument("--fps", type=int, default=24)
     parser.add_argument("--seconds", type=float, default=6.0)
     args = parser.parse_args()
@@ -135,9 +136,10 @@ def main() -> None:
                 return scene, cam
 
             render_sequence(renderer, _frame_at, frames_dir, total_frames, fps=args.fps)
-            mp4_path = out_dir / "pbr_studio_flight.mp4"
-            encode_mp4(frames_dir, mp4_path, fps=args.fps, crf=17)
-            print(f"Saved flight -> {mp4_path}")
+            ext = ".mov" if args.codec == "prores" else ".mp4"
+            vid_path = out_dir / f"pbr_studio_flight{ext}"
+            encode_mp4(frames_dir, vid_path, fps=args.fps, codec=args.codec, crf=17, overwrite=True)
+            print(f"Saved flight -> {vid_path}")
 
 
 if __name__ == "__main__":

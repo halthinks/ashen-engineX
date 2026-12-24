@@ -106,8 +106,16 @@ out_dir = Path(sys.argv[1])
 sdists = sorted(out_dir.glob("ashen_core-*.tar.gz"))
 assert sdists, "No sdist built"
 with tempfile.TemporaryDirectory() as check_dir:
+    root_resolved = Path(check_dir).resolve()
     with tarfile.open(sdists[-1], "r:gz") as tf:
-        tf.extractall(check_dir, filter="data")
+        if hasattr(tarfile, "data_filter"):
+            tf.extractall(check_dir, filter="data")
+        else:
+            for member in tf.getmembers():
+                target = (root_resolved / member.name).resolve()
+                if member.issym() or member.islnk() or not target.is_relative_to(root_resolved):
+                    raise ValueError(f"Unsafe tar member: {member.name}")
+            tf.extractall(check_dir)
     extracted = next(Path(check_dir).glob("ashen_core-*"))
     for meta in ("PKG-INFO", "setup.cfg"):
         (extracted / meta).unlink(missing_ok=True)
