@@ -311,7 +311,7 @@ class LinuxBackendSelectionTests(unittest.TestCase):
     def test_encode_nvenc_command_construction_and_codec_validation(self):
         with tempfile.TemporaryDirectory() as tmp:
             frames_dir = Path(tmp) / "frames"
-            save_png(frames_dir / "frame_000000.png\", np.zeros((32, 32, 3), dtype=np.uint8))" if False else "frame_000000.png", np.zeros((32, 32, 3), dtype=np.uint8))
+            save_png(frames_dir / "frame_000000.png", np.zeros((32, 32, 3), dtype=np.uint8))
 
             with self.assertRaises(ValueError):
                 encode_mp4(frames_dir, Path(tmp) / "bad.mp4", codec="vp9_unknown")
