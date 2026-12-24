@@ -80,8 +80,16 @@ def _geometry(scene):
         normals = item.mesh.normals @ np.linalg.inv(item.transform)
         normals /= np.linalg.norm(normals, axis=1, keepdims=True)
         mat = item.material
-        attrs = np.r_[mat.linear_rgb(), mat.roughness, mat.metallic, mat.grain, mat.reflection]
-        chunks.append(np.column_stack((pos, normals, np.broadcast_to(attrs, (len(pos), 7)))).astype('f4'))
+        attrs = np.r_[
+            mat.linear_rgb(),
+            mat.roughness,
+            mat.metallic,
+            mat.grain,
+            mat.reflection,
+            mat.clearcoat,
+            mat.emissive_linear_rgb(),
+        ]
+        chunks.append(np.column_stack((pos, normals, np.broadcast_to(attrs, (len(pos), 11)))).astype('f4'))
         if item.casts_shadow:
             casters.append(pos.astype('f4'))
     return (np.concatenate(chunks) if chunks else None, np.concatenate(casters) if casters else None)
@@ -163,9 +171,10 @@ class Renderer:
 
     def render(self, scene: Scene, camera: Camera, *, shadows=True):
         """Return top-down RGB8. Rebuild scene buffers from current instances."""
-        if not np.isfinite([scene.ambient, scene.fog]).all() or min(scene.ambient, scene.fog) < 0:
-            raise ValueError("ambient and fog must be finite and nonnegative")
+        if not np.isfinite([scene.ambient, scene.fog, scene.exposure, scene.fill_power]).all() or min(scene.ambient, scene.fog, scene.fill_power) < 0 or scene.exposure <= 0:
+            raise ValueError("ambient, fog, fill_power must be finite and nonnegative, and exposure must be positive")
         horizon, zenith = vector(scene.horizon, "horizon"), vector(scene.zenith, "zenith")
+        fill_color = vector(scene.fill_color, "fill_color")
         vp = camera.matrix(self.width / self.height)
         direction = unit(scene.sun.direction, "sun direction")
         vertices, casters = _geometry(scene)
@@ -188,18 +197,23 @@ class Renderer:
             vao = None
             if vertices is not None:
                 buf = own(ctx.buffer(vertices.tobytes()))
-                vao = own(ctx.vertex_array(program, [(buf, "3f 3f 3f 3f 1f", "point", "normal", "pigment", "finish", "mirror")]))
+                vao = own(ctx.vertex_array(
+                    program,
+                    [(buf, "3f 3f 3f 3f 1f 1f 3f", "point", "normal", "pigment", "finish", "mirror", "coat", "glow")],
+                ))
             reflection = scene.reflection_z is not None
             plane = float(scene.reflection_z) if reflection else 0.0
             if not np.isfinite([plane, scene.surface_time]).all():
                 raise ValueError("reflection_z and surface_time must be finite")
             _matrix(program, "sun_matrix", light)
-            for name, value in (("light_dir", direction), ("light_color", scene.sun.color), ("horizon", horizon)):
+            for name, value in (("light_dir", direction), ("light_color", scene.sun.color), ("horizon", horizon), ("fill_color", fill_color)):
                 program[name].value = tuple(value)
             for name, value in (("power", scene.sun.power), ("ambient", scene.ambient), ("fog_density", scene.fog),
                                 ("shadows_on", bool(shadows and casters is not None)), ("shadow_map", 0),
                                 ("mirror_map", 1), ("mirror_enabled", reflection), ("surface_time", scene.surface_time),
-                                ("plane_z", plane), ("viewport_px", (self.width, self.height))):
+                                ("plane_z", plane), ("viewport_px", (self.width, self.height)),
+                                ("pbr_enabled", bool(scene.pbr)), ("exposure", float(scene.exposure)),
+                                ("fill_power", float(scene.fill_power))):
                 program[name].value = value
             self.shadow.use(0)
             self.caster_slope.use(2)
