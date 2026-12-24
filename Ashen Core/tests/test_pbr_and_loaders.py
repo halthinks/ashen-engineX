@@ -146,6 +146,23 @@ class PbrAndLoaderTests(unittest.TestCase):
                 img = renderer.render(scene, Camera.orbit((0, 0, 0), 3.0, -45, 35))
             self.assertEqual(img.shape, (96, 128, 3))
 
+    def test_version_and_pbr_sequence(self):
+        import ashen_core
+        from ashen_core import render_sequence
+        self.assertEqual(ashen_core.__version__, "0.2.0")
+        scene = Scene(pbr=True, exposure=1.1)
+        scene.add(box(1.0, 1.0, 1.0), Material("#d6a856", roughness=0.25, metallic=0.9, clearcoat=0.5))
+        with tempfile.TemporaryDirectory() as tmp, Renderer(96, 64, shadow_size=128, samples=1) as renderer:
+            frames = render_sequence(
+                renderer,
+                lambda t: (scene, Camera.orbit((0.0, 0.0, 0.5), 3.2, -120.0 + 30.0 * t, 22.0, 36.0)),
+                Path(tmp) / "seq",
+                count=2,
+                fps=8,
+            )
+            self.assertEqual(len(frames), 2)
+            self.assertTrue(all(p.is_file() for p in frames))
+
 
 if __name__ == "__main__":
     unittest.main()

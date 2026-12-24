@@ -1,4 +1,11 @@
-Ashen Core 0.1.0rc6
+Ashen Core 0.2.0 (ashen-engineX)
 Copyright 2026 Nick
 Ashen Engine was created and directed by Nick, with AI-assisted development.
 See NOTICES.md for image credits and separate terms.
+
+Modifications Copyright 2026 halthinks (https://github.com/halthinks/ashen-engineX)
+Licensed under the Apache License, Version 2.0:
+- Ported Ashen Core to headless Linux (OpenGL 3.3 EGL / X11 / OSMesa) and Python 3.10+.
+- Added FFmpeg H.264 MP4 sequence encoding (`encode_mp4`, `ashen encode`, `ashen sequence --mp4`).
+- Added Cook-Torrance GGX PBR shading, clearcoat, emissive materials, studio IBL, and ACES filmic tone mapping.
+- Added native OBJ, STL, and binary glTF 2.0 (GLB) 3D mesh loaders (`load_obj`, `load_stl`, `load_glb`).
