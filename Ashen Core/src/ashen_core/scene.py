@@ -20,6 +20,19 @@ def unit(value, name):
     return result / length
 
 
+def _validate_hex_rgb(value, field_name="color"):
+    hex_str = value.removeprefix("#")
+    if len(hex_str) != 6 or any(c not in "0123456789abcdefABCDEF" for c in hex_str):
+        raise ValueError(f"{field_name} must be an RGB hex triplet such as #cb7545")
+    return hex_str
+
+
+def _hex_to_linear_rgb(value):
+    hex_str = value.removeprefix("#")
+    rgb = np.array([int(hex_str[i:i + 2], 16) / 255.0 for i in (0, 2, 4)])
+    return np.where(rgb <= 0.04045, rgb / 12.92, ((rgb + 0.055) / 1.055) ** 2.4)
+
+
 @dataclass(eq=False)
 class Mesh:
     """Local triangle vertices and their normals, expanded in draw order."""
@@ -42,18 +55,25 @@ class Material:
     metallic: float = 0.0
     grain: float = 0.0
     reflection: float = 0.0
+    clearcoat: float = 0.0
+    emissive: str = "#000000"
+    emissive_strength: float = 0.0
 
     def __post_init__(self):
-        color = self.color.removeprefix("#")
-        if len(color) != 6 or any(c not in "0123456789abcdefABCDEF" for c in color):
-            raise ValueError("color must be an RGB hex triplet such as #cb7545")
-        if not all(0 <= x <= 1 for x in (self.roughness, self.metallic, self.grain, self.reflection)):
-            raise ValueError("roughness, metallic, grain and reflection must lie between 0 and 1")
+        _validate_hex_rgb(self.color, "color")
+        _validate_hex_rgb(self.emissive, "emissive")
+        if not all(0 <= x <= 1 for x in (self.roughness, self.metallic, self.grain, self.reflection, self.clearcoat)):
+            raise ValueError("roughness, metallic, grain, reflection and clearcoat must lie between 0 and 1")
+        if not math.isfinite(self.emissive_strength) or self.emissive_strength < 0:
+            raise ValueError("emissive_strength must be finite and nonnegative")
 
     def linear_rgb(self):
-        value = self.color.removeprefix("#")
-        rgb = np.array([int(value[i:i+2], 16) / 255 for i in (0, 2, 4)])
-        return np.where(rgb <= 0.04045, rgb / 12.92, ((rgb + 0.055) / 1.055) ** 2.4)
+        return _hex_to_linear_rgb(self.color)
+
+    def emissive_linear_rgb(self):
+        if self.emissive_strength <= 0.0:
+            return np.zeros(3, dtype=float)
+        return _hex_to_linear_rgb(self.emissive) * float(self.emissive_strength)
 
 
 @dataclass(frozen=True)
@@ -127,6 +147,10 @@ class Scene:
     zenith: tuple = (0.10, 0.23, 0.36)
     reflection_z: float | None = None
     surface_time: float = 0.0
+    pbr: bool = False
+    exposure: float = 1.0
+    fill_color: tuple = (0.32, 0.64, 0.88)
+    fill_power: float = 0.45
     objects: list = field(default_factory=list, init=False)
 
     def add(self, mesh, material, position=(0,0,0), rotation=(0,0,0), scale=(1,1,1), casts_shadow=True):
@@ -144,3 +168,10 @@ class Scene:
         instance = Instance(mesh, material, vector(position, "position"), rz @ ry @ rx @ np.diag(sizes), bool(casts_shadow))
         self.objects.append(instance)
         return instance
+
+    def add_asset(self, parts, position=(0,0,0), rotation=(0,0,0), scale=(1,1,1), casts_shadow=True):
+        """Add a list of (Mesh, Material) pairs returned by load_glb."""
+        added = []
+        for mesh, mat in parts:
+            added.append(self.add(mesh, mat, position=position, rotation=rotation, scale=scale, casts_shadow=casts_shadow))
+        return added

@@ -4,6 +4,8 @@ in vec3 world_normal;
 in vec3 albedo;
 in vec3 material;
 in float reflectivity;
+in float clearcoat;
+in vec3 emissive_rgb;
 uniform sampler2D mirror_map;
 uniform bool mirror_pass, mirror_enabled;
 uniform float plane_z, surface_time;
@@ -14,7 +16,13 @@ uniform sampler2D shadow_map;
 uniform vec3 light_dir, light_color, eye, horizon;
 uniform float power, ambient, fog_density;
 uniform bool shadows_on;
+uniform bool pbr_enabled;
+uniform float exposure;
+uniform vec3 fill_color;
+uniform float fill_power;
 out vec4 out_color;
+
+const float PI = 3.14159265359;
 
 float grain(vec3 p) {
     vec3 cell = floor(p);
@@ -30,6 +38,7 @@ float grain(vec3 p) {
     }
     return result;
 }
+
 float visibility() {
     vec3 uv = light_clip.xyz / light_clip.w * 0.5 + 0.5;
     // The receiver triangle is a plane in orthographic shadow coordinates.
@@ -68,33 +77,165 @@ float visibility() {
     return sum / 9.0;
 }
 
+float distribution_ggx(float ndh, float roughness) {
+    float a = roughness * roughness;
+    float a2 = a * a;
+    float d = (ndh * ndh) * (a2 - 1.0) + 1.0;
+    return a2 / max(PI * d * d, 1e-5);
+}
+
+float geometry_schlick_ggx(float ndv, float roughness) {
+    float r = roughness + 1.0;
+    float k = (r * r) / 8.0;
+    return ndv / max(ndv * (1.0 - k) + k, 1e-5);
+}
+
+float geometry_smith(float ndv, float ndl, float roughness) {
+    return geometry_schlick_ggx(ndv, roughness) * geometry_schlick_ggx(ndl, roughness);
+}
+
+vec3 fresnel_schlick(float cos_theta, vec3 f0) {
+    return f0 + (1.0 - f0) * pow(clamp(1.0 - cos_theta, 0.0, 1.0), 5.0);
+}
+
+vec3 fresnel_schlick_roughness(float cos_theta, vec3 f0, float roughness) {
+    return f0 + (max(vec3(1.0 - roughness), f0) - f0) * pow(clamp(1.0 - cos_theta, 0.0, 1.0), 5.0);
+}
+
+vec3 sample_studio_ibl(vec3 r, float roughness, vec3 key_dir, vec3 key_col, vec3 fill_dir, vec3 fill_col) {
+    float up = clamp(r.z, -1.0, 1.0);
+    // Studio gradient: dark reflective floor -> warm/cool horizon -> overhead softbox
+    vec3 floor_col = horizon * 0.14;
+    vec3 mid_col = horizon * 0.42 + vec3(0.03, 0.045, 0.05);
+    vec3 top_col = mix(horizon * 0.55, vec3(0.32, 0.46, 0.58), 0.5);
+    vec3 env = up >= 0.0 ? mix(mid_col, top_col, pow(up, 0.55)) : mix(mid_col, floor_col, pow(-up, 0.45));
+
+    // Overhead warm key softbox strip + cool opposing studio rim strip
+    float sharpness = mix(56.0, 3.0, roughness * roughness);
+    float key_box = pow(max(dot(r, normalize(key_dir + vec3(0.0, 0.0, 0.25))), 0.0), sharpness);
+    float fill_box = pow(max(dot(r, fill_dir), 0.0), sharpness * 0.65);
+    float zenith_strip = pow(max(r.z, 0.0), mix(18.0, 2.0, roughness)) * smoothstep(0.15, 0.85, abs(r.x));
+
+    env += key_col * key_box * mix(2.2, 0.45, roughness);
+    env += fill_col * fill_box * mix(1.4, 0.30, roughness);
+    env += vec3(0.85, 0.92, 1.0) * zenith_strip * mix(0.65, 0.12, roughness);
+    return env;
+}
+
+vec3 evaluate_pbr_light(vec3 n, vec3 v, vec3 l, vec3 l_radiance, vec3 base, float roughness, float metallic, float coat) {
+    float ndl = max(dot(n, l), 0.0);
+    float ndv = max(dot(n, v), 1e-4);
+    if (ndl <= 0.0) return vec3(0.0);
+    vec3 h = normalize(v + l);
+    float ndh = max(dot(n, h), 0.0);
+    float hdv = max(dot(h, v), 0.0);
+
+    vec3 f0 = mix(vec3(0.04), base, metallic);
+    float d = distribution_ggx(ndh, roughness);
+    float g = geometry_smith(ndv, ndl, roughness);
+    vec3 f = fresnel_schlick(hdv, f0);
+
+    vec3 spec = (d * g * f) / max(4.0 * ndv * ndl, 1e-4);
+    vec3 kd = (vec3(1.0) - f) * (1.0 - metallic);
+    vec3 out_rad = (kd * base / PI + spec) * l_radiance * ndl;
+
+    // Optional clearcoat lacquer/solder-mask specular lobe
+    if (coat > 0.001) {
+        float coat_r = 0.08;
+        float dc = distribution_ggx(ndh, coat_r);
+        float gc = geometry_smith(ndv, ndl, coat_r);
+        vec3 fc = fresnel_schlick(hdv, vec3(0.04)) * coat;
+        vec3 coat_spec = (dc * gc * fc) / max(4.0 * ndv * ndl, 1e-4);
+        out_rad = out_rad * (1.0 - fc) + coat_spec * l_radiance * ndl;
+    }
+    return out_rad;
+}
+
+vec3 aces_filmic(vec3 x) {
+    const float a = 2.51;
+    const float b = 0.03;
+    const float c = 2.43;
+    const float d = 0.59;
+    const float e = 0.14;
+    return clamp((x * (a * x + b)) / (x * (c * x + d) + e), 0.0, 1.0);
+}
+
 void main() {
     float lit = visibility();
-    if (mirror_pass && (world_pos.z < plane_z+.002 || reflectivity > 0.0)) discard;
+    if (mirror_pass && (world_pos.z < plane_z + .002 || reflectivity > 0.0)) discard;
     vec3 n = normalize(world_normal);
-    vec3 v = normalize(eye-world_pos);
-    float nl = max(dot(n,light_dir),0.0);
-    float variation = material.z * (.55*(grain(world_pos*2.5)-.5)+.38*(grain(world_pos*18.0)-.5));
-    vec3 base = albedo*(1.0+variation);
-    vec3 sky = mix(vec3(.50,.43,.39), vec3(.81,.94,1.13), .5+.5*n.z);
-    vec3 half_angle = normalize(light_dir+v);
-    float shine = pow(max(dot(n,half_angle),0.0), mix(170.0,5.0,material.x*material.x));
-    vec3 spec = mix(vec3(.055),base,material.y) * (1.0-.72*material.x) * shine;
-    float rim = pow(1.0-max(dot(n,v),0.0), 3.0);
-    vec3 radiance = ambient*sky*base + lit*power*light_color*(base*nl+spec*nl*2.8);
-    radiance += material.y * (.08+.28*rim)*sky*base;
-    vec3 rgb = pow(1.0-exp(-max(radiance,vec3(0))), vec3(1.0/2.2));
-    rgb = mix(horizon,rgb,exp(-fog_density*length(eye-world_pos)));
+    vec3 v = normalize(eye - world_pos);
+    float variation = material.z * (.55 * (grain(world_pos * 2.5) - .5) + .38 * (grain(world_pos * 18.0) - .5));
+    vec3 base = max(albedo * (1.0 + variation), vec3(0.0));
+
+    vec3 rgb;
+    if (!pbr_enabled) {
+        float nl = max(dot(n, light_dir), 0.0);
+        vec3 sky = mix(vec3(.50, .43, .39), vec3(.81, .94, 1.13), .5 + .5 * n.z);
+        vec3 half_angle = normalize(light_dir + v);
+        float shine = pow(max(dot(n, half_angle), 0.0), mix(170.0, 5.0, material.x * material.x));
+        vec3 spec = mix(vec3(.055), base, material.y) * (1.0 - .72 * material.x) * shine;
+        float rim = pow(1.0 - max(dot(n, v), 0.0), 3.0);
+        vec3 radiance = ambient * sky * base + lit * power * light_color * (base * nl + spec * nl * 2.8);
+        radiance += material.y * (.08 + .28 * rim) * sky * base;
+        radiance += emissive_rgb;
+        rgb = pow(1.0 - exp(-max(radiance, vec3(0.0))), vec3(1.0 / 2.2));
+    } else {
+        // Subtle procedural micro-normal perturbation driven by grain
+        if (material.z > 0.01) {
+            float eps = 0.015;
+            vec3 p_scaled = world_pos * 24.0;
+            float g0 = grain(p_scaled);
+            vec3 grad = vec3(
+                grain(p_scaled + vec3(eps, 0.0, 0.0)) - g0,
+                grain(p_scaled + vec3(0.0, eps, 0.0)) - g0,
+                grain(p_scaled + vec3(0.0, 0.0, eps)) - g0
+            ) / eps;
+            n = normalize(n - grad * material.z * 0.035);
+        }
+
+        float roughness = clamp(material.x, 0.045, 0.99);
+        float metallic = clamp(material.y, 0.0, 1.0);
+        float ndv = max(dot(n, v), 1e-4);
+        vec3 r = reflect(-v, n);
+
+        // Opposing studio rim/fill light
+        vec3 fill_dir = normalize(vec3(-light_dir.x, -light_dir.y, max(0.32, light_dir.z * 0.65)));
+
+        // Direct PBR lighting (shadowed key sun + studio fill/rim)
+        vec3 radiance = evaluate_pbr_light(n, v, light_dir, light_color * power * lit, base, roughness, metallic, clearcoat);
+        radiance += evaluate_pbr_light(n, v, fill_dir, fill_color * fill_power, base, roughness, metallic, clearcoat);
+
+        // Studio IBL specular & diffuse ambient
+        vec3 f0 = mix(vec3(0.04), base, metallic);
+        vec3 f_ibl = fresnel_schlick_roughness(ndv, f0, roughness);
+        vec3 kd_ibl = (vec3(1.0) - f_ibl) * (1.0 - metallic);
+        vec3 irr_env = mix(horizon * 0.22, horizon * 0.65 + fill_color * 0.28, 0.5 + 0.5 * n.z);
+        vec3 spec_env = sample_studio_ibl(r, roughness, light_dir, light_color, fill_dir, fill_color);
+        vec3 ibl = (kd_ibl * base * irr_env + f_ibl * spec_env) * max(ambient, 0.12);
+
+        if (clearcoat > 0.001) {
+            vec3 coat_f = fresnel_schlick_roughness(ndv, vec3(0.04), 0.08) * clearcoat;
+            vec3 coat_env = sample_studio_ibl(r, 0.08, light_dir, light_color, fill_dir, fill_color);
+            ibl = ibl * (1.0 - coat_f) + coat_f * coat_env * max(ambient * 1.35, 0.25);
+        }
+
+        radiance += ibl + emissive_rgb;
+        vec3 mapped = aces_filmic(max(radiance * exposure, vec3(0.0)));
+        rgb = pow(mapped, vec3(1.0 / 2.2));
+    }
+
+    rgb = mix(horizon, rgb, exp(-fog_density * length(eye - world_pos)));
     if (!mirror_pass && mirror_enabled && reflectivity > 0.0) {
         vec2 pos = world_pos.xy;
-        float d = length(eye-world_pos);
-        float w1 = sin(pos.y*4.3 + pos.x*.69 + surface_time*1.4);
-        float w2 = sin(pos.y*11.7 - pos.x*1.4 - surface_time*1.85);
+        float d = length(eye - world_pos);
+        float w1 = sin(pos.y * 4.3 + pos.x * .69 + surface_time * 1.4);
+        float w2 = sin(pos.y * 11.7 - pos.x * 1.4 - surface_time * 1.85);
         vec2 uv = gl_FragCoord.xy / viewport_px;
-        vec2 ripple = vec2(.0018*(w1+w2*.44), .0052*(w1+w2*.62))/(1.0+.025*d);
-        vec3 reflected = texture(mirror_map,clamp(uv+ripple,vec2(.002),vec2(.998))).rgb;
-        float grazing = pow(1.0-abs(dot(n,v)),2.0);
-        rgb = mix(rgb,reflected,reflectivity*(.20+.79*grazing));
+        vec2 ripple = vec2(.0018 * (w1 + w2 * .44), .0052 * (w1 + w2 * .62)) / (1.0 + .025 * d);
+        vec3 reflected = texture(mirror_map, clamp(uv + ripple, vec2(.002), vec2(.998))).rgb;
+        float grazing = pow(1.0 - abs(dot(n, v)), 2.0);
+        rgb = mix(rgb, reflected, reflectivity * (.20 + .79 * grazing));
     }
-    out_color = vec4(rgb,1);
+    out_color = vec4(rgb, 1.0);
 }
