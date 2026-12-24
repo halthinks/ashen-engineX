@@ -60,6 +60,9 @@ PYTHONPATH="${CORE_DIR}/src" ASHEN_GL_BACKEND="${ASHEN_GL_BACKEND:-egl}" \
 PYTHONPATH="${CORE_DIR}/src" ASHEN_GL_BACKEND="${ASHEN_GL_BACKEND:-egl}" \
     python3 "${REPO_ROOT}/examples/pbr_studio_demo.py" \
     --out "${TMP_SMOKE}/pbr_stream" --flight --stream --codec prores --seconds 0.25 --fps 8 --width 320 --height 180 --samples 1 --shadow-size 256
+PYTHONPATH="${CORE_DIR}/src" ASHEN_GL_BACKEND="${ASHEN_GL_BACKEND:-egl}" \
+    python3 "${REPO_ROOT}/examples/glb_prores_studio.py" \
+    --out "${TMP_SMOKE}/glb_prores" --codec prores --seconds 0.25 --fps 8 --subframes 2 --width 320 --height 180 --samples 1 --shadow-size 256 --still
 ASHEN_GL_BACKEND="${ASHEN_GL_BACKEND:-egl}" \
     python3 "${REPO_ROOT}/examples/nvenc_8k_stream.py" \
     --width 320 --height 180 --duration 0.5 --fps 8 --codec libx264 --keyframe "${TMP_SMOKE}/key.png"

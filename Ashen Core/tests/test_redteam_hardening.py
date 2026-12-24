@@ -1,3 +1,4 @@
+import io
 """Adversarial regression tests for 3D parsers, renderer/shaders, output/CLI, and setup checks."""
 import importlib.util
 import json
@@ -245,6 +246,46 @@ class ParserHardeningTests(unittest.TestCase):
 
             with self.assertRaises(ValueError):
                 TextureMap(5000, 16, 3, b"\x00" * (5000 * 16 * 3))
+
+            with self.assertRaises(ValueError):
+                Material("#ffffff", alpha_mode="ADDITIVE")
+            with self.assertRaises(ValueError):
+                Material("#ffffff", alpha=1.2)
+            with self.assertRaises(ValueError):
+                Material("#ffffff", alpha=True)
+            with self.assertRaises(ValueError):
+                Material("#ffffff", alpha_cutoff=-0.1)
+            with self.assertRaises(ValueError):
+                Material("#ffffff", occlusion_strength=1.5)
+
+            for bad_mat in (
+                {"alphaMode": "MULTIPLY"},
+                {"alphaMode": "MASK", "alphaCutoff": -0.2},
+                {"alphaMode": "MASK", "alphaCutoff": 2.0},
+                {"alphaMode": "BLEND", "pbrMetallicRoughness": {"baseColorFactor": [1.0, 1.0, 1.0, -0.1]}},
+                {"occlusionTexture": {"index": 0, "strength": 1.8}},
+            ):
+                png_1x1 = io.BytesIO()
+                from PIL import Image as _PILImage
+                _PILImage.new("RGB", (1, 1), (255, 255, 255)).save(png_1x1, format="PNG")
+                pbytes = png_1x1.getvalue()
+                bad_glb = Path(tmp) / "bad_alpha_ao.glb"
+                bad_glb.write_bytes(_pack_glb({
+                    "asset": {"version": "2.0"},
+                    "scene": 0, "scenes": [{"nodes": [0]}], "nodes": [{"mesh": 0}],
+                    "images": [{"bufferView": 1, "mimeType": "image/png"}],
+                    "textures": [{"source": 0}],
+                    "materials": [bad_mat],
+                    "meshes": [{"primitives": [{"attributes": {"POSITION": 0}, "material": 0}]}],
+                    "bufferViews": [
+                        {"buffer": 0, "byteOffset": 0, "byteLength": len(pos)},
+                        {"buffer": 0, "byteOffset": len(pos), "byteLength": len(pbytes)},
+                    ],
+                    "accessors": [{"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3"}],
+                }, pos + pbytes))
+                with self.assertRaises(ValueError):
+                    load_glb(bad_glb)
+
 
 class RendererAndPipelineHardeningTests(unittest.TestCase):
     def test_renderer_geometry_and_backend_guards(self):

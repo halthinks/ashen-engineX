@@ -19,8 +19,14 @@ uniform sampler2D base_color_map;
 uniform sampler2D metallic_roughness_map;
 uniform sampler2D normal_map;
 uniform sampler2D emissive_map;
+uniform sampler2D occlusion_map;
 uniform ivec4 tex_flags;
+uniform int has_occlusion_map;
 uniform float normal_scale;
+uniform float occlusion_strength;
+uniform int alpha_mode;
+uniform float base_alpha;
+uniform float alpha_cutoff;
 uniform vec3 light_dir, light_color, eye, horizon;
 uniform float power, ambient, fog_density;
 uniform bool shadows_on;
@@ -202,15 +208,24 @@ vec3 aces_filmic(vec3 x) {
 
 void main() {
     float lit = visibility();
-    if (mirror_pass && (world_pos.z < plane_z + .002 || reflectivity > 0.0)) discard;
+    vec4 base_sample = tex_flags.x != 0 ? texture(base_color_map, tex_uv) : vec4(1.0);
+    float frag_alpha = clamp(base_alpha * base_sample.a, 0.0, 1.0);
     vec3 n = safe_normalize(world_normal, vec3(0.0, 0.0, 1.0));
     if (tex_flags.z != 0) {
         vec3 map_rgb = texture(normal_map, tex_uv).rgb;
         vec3 map_ts = vec3(map_rgb.x * 2.0 - 1.0, -(map_rgb.y * 2.0 - 1.0), map_rgb.z * 2.0 - 1.0);
         n = perturb_normal_cotangent(n, world_pos, tex_uv, map_ts, normal_scale);
     }
+    if (mirror_pass && (world_pos.z < plane_z + .002 || reflectivity > 0.0)) discard;
+    if (alpha_mode == 1 && frag_alpha < alpha_cutoff) discard;
+
+    float ao = 1.0;
+    if (has_occlusion_map != 0) {
+        float raw_ao = texture(occlusion_map, tex_uv).r;
+        ao = clamp(1.0 + occlusion_strength * (raw_ao - 1.0), 0.0, 1.0);
+    }
     vec3 v = safe_normalize(eye - world_pos, n);
-    vec3 tex_base = tex_flags.x != 0 ? srgb_to_linear(texture(base_color_map, tex_uv).rgb) : vec3(1.0);
+    vec3 tex_base = tex_flags.x != 0 ? srgb_to_linear(base_sample.rgb) : vec3(1.0);
     vec3 mat_props = material;
     if (tex_flags.y != 0) {
         vec4 mr_sample = texture(metallic_roughness_map, tex_uv);
@@ -229,8 +244,8 @@ void main() {
         float shine = pow(max(dot(n, half_angle), 0.0), mix(170.0, 5.0, mat_props.x * mat_props.x));
         vec3 spec = mix(vec3(.055), base, mat_props.y) * (1.0 - .72 * mat_props.x) * shine;
         float rim = pow(clamp(1.0 - max(dot(n, v), 0.0), 0.0, 1.0), 3.0);
-        vec3 radiance = ambient * sky * base + lit * power * light_color * (base * nl + spec * nl * 2.8);
-        radiance += mat_props.y * (.08 + .28 * rim) * sky * base;
+        vec3 radiance = (ambient * ao) * sky * base + lit * power * light_color * (base * nl + spec * nl * 2.8);
+        radiance += mat_props.y * (.08 + .28 * rim) * ao * sky * base;
         radiance += emissive_term;
         rgb = pow(1.0 - exp(-max(radiance, vec3(0.0))), vec3(1.0 / 2.2));
     } else {
@@ -273,7 +288,7 @@ void main() {
             ibl = ibl * (1.0 - coat_f) + coat_f * coat_env * max(ambient * 1.35, 0.25);
         }
 
-        radiance += ibl + emissive_term;
+        radiance += ibl * ao + emissive_term;
         vec3 mapped = aces_filmic(max(radiance * exposure, vec3(0.0)));
         rgb = pow(mapped, vec3(1.0 / 2.2));
     }
@@ -290,5 +305,6 @@ void main() {
         float grazing = pow(clamp(1.0 - abs(dot(n, v)), 0.0, 1.0), 2.0);
         rgb = mix(rgb, reflected, reflectivity * (.20 + .79 * grazing));
     }
-    out_color = vec4(rgb, 1.0);
+    float out_a = (alpha_mode == 2) ? frag_alpha : 1.0;
+    out_color = vec4(rgb, out_a);
 }
