@@ -19,14 +19,14 @@ Universal cross-platform Apple Silicon / Intel macOS (`darwin` `CGL` OpenGL 4.1 
 - **4K UHD Velvet, Beer-Lambert Volume Crystal, Thin-Film Iridescence & Clearcoat Metal Showcase (`examples/velvet_volume_iridescence_4k_prores.py`)**:
   - Self-contained HDR studio + 11-extension binary `.glb` showcase rendering 4K UHD (`3840x2160`) 10-bit 4:2:2 Apple ProRes 422 `.mov` and BT.709 H.264 `.mp4`.
 - **Verification & Cross-Platform Hardware Proof**:
-  - **74/74 passing tests** (`64` unit/PBR/loader/red-team tests, `3` ordered-pass tests, `6` manifest integrity tests) verified end-to-end on both **Apple Silicon M6 macOS (`darwin` `arm64`, `OpenGL 4.1 APPLE-23.1.1`, Python `3.15.0`)** and **Linux NVIDIA Tesla T4 GPU (`EGL`, `OpenGL 3.3.0 NVIDIA 595.112.07`, Python `3.13.5`)**.
+  - **74/74 passing tests** (`65` unit/PBR/loader/red-team tests, `3` ordered-pass tests, `6` manifest integrity tests) verified end-to-end on both **Apple Silicon M6 macOS (`darwin` `arm64`, `OpenGL 4.1 APPLE-23.1.1`, Python `3.15.0`)** and **Linux NVIDIA Tesla T4 GPU (`EGL`, `OpenGL 3.3.0 NVIDIA 595.112.07`, Python `3.13.5`)**.
 
 ### Verified Integrity Digests (`v0.2.6`)
 
 - `Ashen Core/SOURCE.sha256`: `066871c4b83228441ccae1fa3257ccfdaefda309374c9ee0cc5604826df2ec37` (`97` verified source files)
 - `Ashen-Core-X-0.2.6.zip`: `90e0086ba13dea8f2d446191541ddcf7ce300225fd55b76b1aa94472422e28b8`
-- `ashen_core-0.2.6-py3-none-any.whl`: `98bacdfec5ac424ebbbd0350a711dead8667e4dd220dceafc258b715df872826`
-- `ashen_core-0.2.6.tar.gz`: `c3aee3f04407e271a45e96a8437e5816befdc371122c828f6535c3f43852f032`
+- `ashen_core-0.2.6-py3-none-any.whl`: `7c668ae336fd86f972cdd16062008974664fbeb365d5e4adc232d8822e2d6f69`
+- `ashen_core-0.2.6.tar.gz`: `8fd4fb21345688a02059fd1454d0c7ba0ab1b5e3228403d14fac52a0e0c338a1`
 
 ## v0.2.5 (2026-12-25)
 
