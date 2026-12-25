@@ -1,4 +1,4 @@
-# Modified in 2026 by halthinks (ashen-engineX 0.2.6) from Ashen Core 0.1.0rc6:
+# Modified in 2026 by halthinks (ashen-engineX 0.2.7) from Ashen Core 0.1.0rc6:
 # added headless Linux EGL/X11/OSMesa context selection, device_index, VEC4 tangent attributes, KHR_materials_ior/transmission opaque-grab refraction, KHR_materials_sheen/specular 16-sampler RGBA packing, PBR/texture/UVTransform/EnvironmentMap/PunctualLight bindings, and matrix/lifecycle hardening.
 """Offscreen OpenGL pipeline. All targets belong to one Renderer."""
 from contextlib import ExitStack
@@ -265,6 +265,7 @@ def _geometry_batches(scene):
             mat.thickness_texture,
             mat.iridescence_texture,
             mat.iridescence_thickness_texture,
+            mat.anisotropy_texture,
         )
         eff_uvs = mat.effective_uv_transforms()
         eff_sets = mat.effective_uv_sets()
@@ -299,6 +300,9 @@ def _geometry_batches(scene):
             float(mat.iridescence),
             float(mat.iridescence_ior),
             (float(mat.iridescence_thickness_min), float(mat.iridescence_thickness_max)),
+            float(mat.anisotropy),
+            (float(math.cos(mat.anisotropy_rotation)), float(math.sin(mat.anisotropy_rotation))),
+            float(mat.dispersion),
         )
         is_transmissive = (not mat.unlit) and trans_factor > 0.0 and float(mat.metallic) < 1.0 and ior_val != 0.0
         if mode_id == 2 or is_transmissive:
@@ -482,6 +486,7 @@ class Renderer:
             uploaded_textures: dict[TextureMap, gl.Texture] = {}
             packed_rgba_textures: dict[tuple[TextureMap | None, TextureMap | None], gl.Texture] = {}
             packed_rg_textures: dict[tuple[TextureMap | None, TextureMap | None], gl.Texture] = {}
+            packed_orm_textures: dict[tuple[TextureMap | None, TextureMap | None], gl.Texture] = {}
 
             def get_gl_texture(tmap: TextureMap | None) -> gl.Texture:
                 if tmap is None:
@@ -583,6 +588,48 @@ class Renderer:
                 packed_rg_textures[pair_key] = gtex
                 return gtex
 
+            def get_packed_orm_texture(occ_tm: TextureMap | None, mr_tm: TextureMap | None) -> gl.Texture:
+                """Pack standard Khronos ORM (.r=occlusion, .g=roughness, .b=metallic) into unit 4."""
+                if occ_tm is None and mr_tm is None:
+                    return self.white_texture
+                if occ_tm is None or occ_tm is mr_tm:
+                    return get_gl_texture(mr_tm)
+                if mr_tm is None:
+                    return get_gl_texture(occ_tm)
+                pair_key = (occ_tm, mr_tm)
+                cached_orm = packed_orm_textures.get(pair_key)
+                if cached_orm is not None:
+                    return cached_orm
+                w = max(occ_tm.width, mr_tm.width)
+                h = max(occ_tm.height, mr_tm.height)
+                if max(w, h) > max_tex:
+                    raise ValueError(f"Packed ORM TextureMap ({w}x{h}) exceeds GL_MAX_TEXTURE_SIZE ({max_tex})")
+                rgb = np.full((h, w, 3), 255, dtype=np.uint8)
+                occ_arr = np.frombuffer(occ_tm.data, dtype=np.uint8).reshape(occ_tm.height, occ_tm.width, occ_tm.channels)[:, :, 0]
+                if (occ_tm.width, occ_tm.height) != (w, h):
+                    occ_arr = np.asarray(
+                        Image.fromarray(occ_arr, mode="L").resize((w, h), Image.Resampling.BILINEAR),
+                        dtype=np.uint8,
+                    )
+                mr_arr = np.frombuffer(mr_tm.data, dtype=np.uint8).reshape(mr_tm.height, mr_tm.width, mr_tm.channels)[:, :, :3]
+                if (mr_tm.width, mr_tm.height) != (w, h):
+                    mr_arr = np.asarray(
+                        Image.fromarray(mr_arr, mode="RGB").resize((w, h), Image.Resampling.BILINEAR),
+                        dtype=np.uint8,
+                    )
+                rgb[:, :, 0] = occ_arr
+                rgb[:, :, 1] = mr_arr[:, :, 1]
+                rgb[:, :, 2] = mr_arr[:, :, 2]
+                gtex = own(ctx.texture((w, h), 3, np.ascontiguousarray(rgb).tobytes(), alignment=1))
+                gtex.repeat_x = gtex.repeat_y = True
+                if w > 1 or h > 1:
+                    gtex.build_mipmaps()
+                    gtex.filter = (gl.LINEAR_MIPMAP_LINEAR, gl.LINEAR)
+                else:
+                    gtex.filter = (gl.LINEAR, gl.LINEAR)
+                packed_orm_textures[pair_key] = gtex
+                return gtex
+
             env_gl_tex = self.white_texture
             env_max_mip = 0.0
             has_env = 0
@@ -644,24 +691,26 @@ class Renderer:
                     mode_id, eff_alpha, eff_cutoff, ior_val, f0_val, trans_factor,
                     packed_uvs, active_uv_sets, sheen_col, sheen_rough, spec_val, spec_col,
                     eff_thickness, vol_atten, is_unlit, irid_val, irid_ior, irid_thick_range,
+                    aniso_val, aniso_rot_cs, disp_val,
                 ) = tex_key
                 (
                     base_tm, mr_tm, norm_tm, em_tm, occ_tm,
                     cc_tm, cc_rough_tm, cc_norm_tm, trans_tm,
                     sheen_col_tm, sheen_rough_tm, spec_col_tm, spec_tm,
-                    thick_tm, irid_tm, irid_thick_tm,
+                    thick_tm, irid_tm, irid_thick_tm, aniso_tm,
                 ) = slot_texs
-                # 16-sampler budget (0..15):
-                # 3..7 = base, mr, norm, emissive, occ
-                # 9 = clearcoat_map (R=cc, G=cc_rough), 10 = iridescence_map (R=irid, G=irid_thick),
-                # 11 = clearcoat_normal_map, 12 = transmission_map (R=trans, G=thickness),
+                # 16-sampler OpenGL Core hardware ceiling (0..15):
+                # 3 = base_color_map, 4 = metallic_roughness_map (ORM: R=occ, G=rough, B=metal),
+                # 5 = normal_map, 6 = emissive_map, 7 = anisotropy_map (RGB linear: RG=dir, B=strength),
+                # 8 = env_map, 9 = clearcoat_map (R=cc, G=cc_rough), 10 = iridescence_map (R=irid, G=irid_thick),
+                # 11 = clearcoat_normal_map, 12 = transmission_map (R=trans, G=thickness), 13 = scene_grab_map,
                 # 14 = sheen_map (RGB=sheen_col, A=sheen_rough), 15 = specular_map (RGB=spec_col, A=spec)
                 gl_texs = (
                     get_gl_texture(base_tm),
-                    get_gl_texture(mr_tm),
+                    get_packed_orm_texture(occ_tm, mr_tm),
                     get_gl_texture(norm_tm),
                     get_gl_texture(em_tm),
-                    get_gl_texture(occ_tm),
+                    get_gl_texture(aniso_tm),
                     get_packed_rg_texture(cc_tm, cc_rough_tm),
                     get_packed_rg_texture(irid_tm, irid_thick_tm),
                     get_gl_texture(cc_norm_tm),
@@ -697,6 +746,7 @@ class Renderer:
                     int(irid_thick_tm is not None),
                 )
                 has_occ = int(occ_tm is not None)
+                has_aniso = int(aniso_tm is not None)
                 uv_mats = [p[:4] for p in packed_uvs]
                 uv_offs = [p[4:] for p in packed_uvs]
                 uv_sets = list(active_uv_sets)
@@ -709,6 +759,7 @@ class Renderer:
                     sheen_col, sheen_rough, spec_val, spec_col,
                     eff_thickness, vol_atten, is_unlit,
                     irid_flags, irid_val, irid_ior, irid_thick_range,
+                    has_aniso, aniso_val, aniso_rot_cs, disp_val,
                 )
 
             opaque_calls = []
@@ -738,7 +789,7 @@ class Renderer:
                                 ("pbr_enabled", bool(scene.pbr)), ("exposure", float(scene.exposure)),
                                 ("fill_power", float(scene.fill_power)),
                                 ("base_color_map", 3), ("metallic_roughness_map", 4),
-                                ("normal_map", 5), ("emissive_map", 6), ("occlusion_map", 7),
+                                ("normal_map", 5), ("emissive_map", 6), ("anisotropy_map", 7),
                                 ("env_map", 8), ("clearcoat_map", 9), ("iridescence_map", 10),
                                 ("clearcoat_normal_map", 11), ("transmission_map", 12), ("scene_grab_map", 13), ("sheen_map", 14), ("specular_map", 15),
                                 ("has_scene_grab", 0), ("grab_max_mip", 0.0),
@@ -804,6 +855,7 @@ class Renderer:
                 sheen_col, sheen_rough, spec_val, spec_col,
                 eff_thickness, vol_atten, is_unlit,
                 irid_flags, irid_val, irid_ior, irid_thick_range,
+                has_aniso, aniso_val, aniso_rot_cs, disp_val,
             ):
                 gl_texs[0].use(3)
                 gl_texs[1].use(4)
@@ -826,6 +878,8 @@ class Renderer:
                     program["spec_tex_flags"].value = spec_flags
                 if "has_occlusion_map" in program:
                     program["has_occlusion_map"].value = has_occ
+                if "has_anisotropy_map" in program:
+                    program["has_anisotropy_map"].value = has_aniso
                 if "trans_vol_tex_flags" in program:
                     program["trans_vol_tex_flags"].value = trans_vol_flags
                 if "irid_tex_flags" in program:
@@ -868,6 +922,12 @@ class Renderer:
                     program["iridescence_ior"].value = irid_ior
                 if "iridescence_thickness_range" in program:
                     program["iridescence_thickness_range"].value = irid_thick_range
+                if "anisotropy_strength" in program:
+                    program["anisotropy_strength"].value = aniso_val
+                if "anisotropy_rotation_cs" in program:
+                    program["anisotropy_rotation_cs"].value = aniso_rot_cs
+                if "dispersion_factor" in program:
+                    program["dispersion_factor"].value = disp_val
                 if "uv_mat" in program:
                     program["uv_mat"].value = uv_mats
                 if "uv_off" in program:
