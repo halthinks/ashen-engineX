@@ -98,6 +98,91 @@ _ZERO_VEC4 = (0.0, 0.0, 0.0, 0.0)
 _MAX_SORTED_BLEND_TRIS = 250_000
 
 
+_CLIP_PLANES = (
+    (1.0, 0.0, 0.0, 0.99999),
+    (-1.0, 0.0, 0.0, 0.99999),
+    (0.0, 1.0, 0.0, 0.99999),
+    (0.0, -1.0, 0.0, 0.99999),
+    (0.0, 0.0, 1.0, 0.99999),
+    (0.0, 0.0, -1.0, 0.99999),
+)
+
+
+def _clip_vertices_to_frustum(vertices: np.ndarray, matrix: np.ndarray) -> np.ndarray:
+    """Pre-clip straddling triangles in homogeneous clip space for software GL rasterizers."""
+    n_tris = len(vertices) // 3
+    if n_tris == 0:
+        return vertices
+    pts64 = vertices[:, :3].astype(np.float64)
+    m64 = np.asarray(matrix, dtype=np.float64)
+    clip = pts64 @ m64[:, :3].T + m64[:, 3]
+    tri_clip = clip.reshape(n_tris, 3, 4)
+    w = tri_clip[:, :, 3]
+    margin_w = w * 0.99999
+    inside = (
+        np.all(w > 1e-6, axis=1)
+        & np.all(np.abs(tri_clip[:, :, 0]) <= margin_w, axis=1)
+        & np.all(np.abs(tri_clip[:, :, 1]) <= margin_w, axis=1)
+        & np.all(np.abs(tri_clip[:, :, 2]) <= margin_w, axis=1)
+    )
+    if np.all(inside):
+        return vertices
+    outside = (
+        np.all(margin_w + tri_clip[:, :, 0] < 0.0, axis=1)
+        | np.all(margin_w - tri_clip[:, :, 0] < 0.0, axis=1)
+        | np.all(margin_w + tri_clip[:, :, 1] < 0.0, axis=1)
+        | np.all(margin_w - tri_clip[:, :, 1] < 0.0, axis=1)
+        | np.all(margin_w + tri_clip[:, :, 2] < 0.0, axis=1)
+        | np.all(margin_w - tri_clip[:, :, 2] < 0.0, axis=1)
+    )
+    cols = vertices.shape[1]
+    tris_f4 = vertices.reshape(n_tris, 3, cols)
+    kept_inside = tris_f4[inside]
+    straddle_idx = np.flatnonzero(~inside & ~outside)
+    clipped_tris = []
+    if len(straddle_idx):
+        tris64 = vertices.astype(np.float64).reshape(n_tris, 3, cols)
+        for tid in straddle_idx:
+            poly = [(tris64[tid, k], tri_clip[tid, k]) for k in range(3)]
+            for px, py, pz, pw in _CLIP_PLANES:
+                if len(poly) < 3:
+                    poly = []
+                    break
+                nxt = []
+                plen = len(poly)
+                for i in range(plen):
+                    v1, c1 = poly[i]
+                    v2, c2 = poly[(i + 1) % plen]
+                    d1 = px * c1[0] + py * c1[1] + pz * c1[2] + pw * c1[3]
+                    d2 = px * c2[0] + py * c2[1] + pz * c2[2] + pw * c2[3]
+                    if d1 >= 0.0:
+                        nxt.append((v1, c1))
+                    if (d1 >= 0.0) != (d2 >= 0.0):
+                        denom = d1 - d2
+                        alpha = 0.5 if abs(denom) < 1e-15 else min(max(d1 / denom, 0.0), 1.0)
+                        vm = v1 + alpha * (v2 - v1)
+                        nlen = float(np.linalg.norm(vm[3:6]))
+                        if nlen > 1e-12:
+                            vm[3:6] /= nlen
+                        if cols >= 14 and abs(vm[13]) >= 0.5:
+                            tlen = float(np.linalg.norm(vm[10:13]))
+                            if tlen > 1e-12:
+                                vm[10:13] /= tlen
+                        cm = c1 + alpha * (c2 - c1)
+                        nxt.append((vm, cm))
+                poly = nxt
+            for i in range(1, len(poly) - 1):
+                clipped_tris.append(np.stack((poly[0][0], poly[i][0], poly[i + 1][0]), axis=0).astype("f4"))
+    parts = []
+    if len(kept_inside):
+        parts.append(kept_inside.reshape(-1, cols))
+    if clipped_tris:
+        parts.append(np.concatenate(clipped_tris, axis=0))
+    if not parts:
+        return np.empty((0, cols), dtype="f4")
+    return np.ascontiguousarray(np.concatenate(parts, axis=0), dtype="f4")
+
+
 def _geometry_batches(scene):
     opaque_batches = []
     blend_items = []
@@ -309,6 +394,7 @@ class Renderer:
             ctx, used_backend = _create_context(require=330, backend=backend, device_index=device_index)
             self.ctx = self._keep(ctx)
             self.backend = used_backend
+            self._needs_frustum_preclip = "Apple Software Renderer" in str(ctx.info.get("GL_RENDERER", ""))
             if max(width, height, shadow_size) > ctx.info["GL_MAX_TEXTURE_SIZE"] or samples > ctx.max_samples and samples != 1:
                 raise ValueError("target exceeds device limits; reduce dimensions, samples or shadow size")
             shaders = files("ashen_core").joinpath("shaders")
@@ -627,9 +713,12 @@ class Renderer:
 
             opaque_calls = []
             for vertices, tex_key in opaque_batches:
-                buf = own(ctx.buffer(vertices.tobytes()))
-                vao = own(ctx.vertex_array(program, [(buf, _VERTEX_FORMAT, *_VERTEX_ATTRS)]))
-                opaque_calls.append((vao, *_bind_state(tex_key)))
+                if self._needs_frustum_preclip:
+                    opaque_calls.append((None, vertices, *_bind_state(tex_key)))
+                else:
+                    buf = own(ctx.buffer(vertices.tobytes()))
+                    vao = own(ctx.vertex_array(program, [(buf, _VERTEX_FORMAT, *_VERTEX_ATTRS)]))
+                    opaque_calls.append((vao, None, *_bind_state(tex_key)))
 
             prepared_blends = []
             for vertices, tex_key, centroid in blend_items:
@@ -821,9 +910,18 @@ class Renderer:
                     program["mirror_pass"].value = mirrored
                     if "has_scene_grab" in program:
                         program["has_scene_grab"].value = 0
-                    for vao, *state in opaque_calls:
-                        _apply_call_uniforms(*state)
-                        vao.render()
+                    for vao, raw_vertices, *state in opaque_calls:
+                        if vao is None:
+                            clipped = _clip_vertices_to_frustum(raw_vertices, matrix)
+                            if len(clipped) == 0:
+                                continue
+                            cbuf = own(ctx.buffer(clipped.tobytes()))
+                            cvao = own(ctx.vertex_array(program, [(cbuf, _VERTEX_FORMAT, *_VERTEX_ATTRS)]))
+                            _apply_call_uniforms(*state)
+                            cvao.render()
+                        else:
+                            _apply_call_uniforms(*state)
+                            vao.render()
                     if prepared_blends:
                         if any_transmissive_blend and not mirrored:
                             if self.grab_target is None:
@@ -876,6 +974,10 @@ class Renderer:
                                     draw_verts = tris[np.argsort(-d2, kind="stable")].reshape(len(vertices), -1)
                                 else:
                                     draw_verts = vertices
+                                if self._needs_frustum_preclip:
+                                    draw_verts = _clip_vertices_to_frustum(draw_verts, matrix)
+                                    if len(draw_verts) == 0:
+                                        continue
                                 bbuf = own(ctx.buffer(np.ascontiguousarray(draw_verts).tobytes()))
                                 bvao = own(ctx.vertex_array(program, [(bbuf, _VERTEX_FORMAT, *_VERTEX_ATTRS)]))
                                 _apply_call_uniforms(*state)

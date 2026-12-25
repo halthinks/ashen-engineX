@@ -414,6 +414,50 @@ class LinuxBackendSelectionTests(unittest.TestCase):
             self.assertEqual(cm.exception.code, 0)
         self.assertIn("frame_", buf.getvalue())
 
+    def test_software_frustum_preclip_homogeneous_accuracy(self):
+        import numpy as np
+        from ashen_core import Camera
+        from ashen_core.renderer import _clip_vertices_to_frustum
+
+        cam = Camera.look_at((5, -7, 4), (0, 0, 1))
+        mvp = cam.matrix(16.0 / 9.0)
+
+        # 1. Completely inside triangle returns original array unchanged
+        inside_tri = np.zeros((3, 26), dtype="f4")
+        inside_tri[:, :3] = [[-0.5, -0.5, 0.5], [0.5, -0.5, 0.5], [0.0, 0.5, 1.0]]
+        inside_tri[:, 5] = 1.0
+        same = _clip_vertices_to_frustum(inside_tri, mvp)
+        self.assertIs(same, inside_tri)
+
+        # 2. Completely behind-camera triangle culls cleanly to 0 rows
+        behind_tri = np.zeros((3, 26), dtype="f4")
+        behind_tri[:, :3] = [[8.0, -11.0, 6.0], [9.0, -11.0, 6.0], [8.5, -12.0, 7.0]]
+        behind_tri[:, 5] = 1.0
+        culled = _clip_vertices_to_frustum(behind_tri, mvp)
+        self.assertEqual(culled.shape, (0, 26))
+
+        # 3. Large floor quad straddling frustum planes splits into valid in-frustum sub-triangles
+        floor = np.zeros((6, 26), dtype="f4")
+        floor[:, :3] = [
+            [4.5, -4.5, 0.0], [4.5, 4.5, 0.0], [-4.5, 4.5, 0.0],
+            [4.5, -4.5, 0.0], [-4.5, 4.5, 0.0], [-4.5, -4.5, 0.0],
+        ]
+        floor[:, 5] = 1.0
+        floor[:, 10] = 1.0
+        floor[:, 13] = 1.0
+        clipped = _clip_vertices_to_frustum(floor, mvp)
+        self.assertGreaterEqual(len(clipped), 9)
+        self.assertEqual(len(clipped) % 3, 0)
+        clip_coords = clipped[:, :3].astype(np.float64) @ mvp[:, :3].T + mvp[:, 3]
+        w = clip_coords[:, 3]
+        self.assertTrue(np.all(w > 0.0))
+        ndc = np.abs(clip_coords[:, :3]) / w[:, None]
+        self.assertTrue(np.all(ndc <= 1.0001))
+        n_norms = np.linalg.norm(clipped[:, 3:6], axis=1)
+        t_norms = np.linalg.norm(clipped[:, 10:13], axis=1)
+        self.assertTrue(np.allclose(n_norms, 1.0, atol=1e-5))
+        self.assertTrue(np.allclose(t_norms, 1.0, atol=1e-5))
+
 
 if __name__ == "__main__":
     unittest.main()

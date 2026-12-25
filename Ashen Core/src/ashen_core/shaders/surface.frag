@@ -197,7 +197,8 @@ float visibility() {
     if (abs(plane.z) > 1e-6 * length(plane))
         depthPerTexel = -plane.xy / plane.z / vec2(size);
 
-    float tolerance = 0.000002 + min(dot(abs(depthPerTexel), vec2(1.0 / 128.0)), 0.00008);
+    float raster_ulp = 1.25e-8 * float(max(size.x, size.y));
+    float tolerance = 0.000002 + raster_ulp + min(dot(abs(depthPerTexel), vec2(1.0 / 128.0)), 0.00008);
     float sum = 0.0;
     for (int j = -1; j <= 1; ++j) {
         for (int i = -1; i <= 1; ++i) {
