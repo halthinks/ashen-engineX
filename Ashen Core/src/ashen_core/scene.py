@@ -1,4 +1,4 @@
-# Modified in 2026 by halthinks (ashen-engineX 0.2.6) from Ashen Core 0.1.0rc6:
+# Modified in 2026 by halthinks (ashen-engineX 0.2.7) from Ashen Core 0.1.0rc6:
 # added TextureMap, EnvironmentMap, UVTransform, PunctualLight, Mesh.uvs/uvs1/tangents + compute_tangents(), PBR/clearcoat/IOR/transmission/sheen/specular/alpha/UV Material fields, Camera roll, and Scene HDR IBL & KHR_lights_punctual controls.
 """Scene data and coordinate conventions for Ashen Core."""
 from dataclasses import dataclass, field
@@ -415,6 +415,12 @@ class Material:
     iridescence_thickness_uv_transform: UVTransform | None = None
     iridescence_uv_set: int = 0
     iridescence_thickness_uv_set: int = 0
+    anisotropy: float = 0.0
+    anisotropy_rotation: float = 0.0
+    anisotropy_texture: TextureMap | None = None
+    anisotropy_uv_transform: UVTransform | None = None
+    anisotropy_uv_set: int = 0
+    dispersion: float = 0.0
 
     def __post_init__(self):
         _validate_hex_rgb(self.color, "color")
@@ -433,6 +439,7 @@ class Material:
             (self.sheen_roughness, "sheen_roughness"),
             (self.specular, "specular"),
             (self.iridescence, "iridescence"),
+            (self.anisotropy, "anisotropy"),
         ):
             if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val) or not (0.0 <= float(val) <= 1.0):
                 raise ValueError(f"{label} must lie between 0 and 1")
@@ -451,6 +458,7 @@ class Material:
             (self.thickness, "thickness"),
             (self.iridescence_thickness_min, "iridescence_thickness_min"),
             (self.iridescence_thickness_max, "iridescence_thickness_max"),
+            (self.dispersion, "dispersion"),
         ):
             if isinstance(nonneg_val, bool) or not isinstance(nonneg_val, (int, float)) or not math.isfinite(float(nonneg_val)) or float(nonneg_val) < 0.0:
                 raise ValueError(f"{nonneg_label} must be finite and nonnegative")
@@ -458,6 +466,9 @@ class Material:
         if isinstance(self.iridescence_ior, bool) or not isinstance(self.iridescence_ior, (int, float)) or not math.isfinite(float(self.iridescence_ior)) or float(self.iridescence_ior) < 1.0:
             raise ValueError("iridescence_ior must be a finite number >= 1.0")
         object.__setattr__(self, "iridescence_ior", float(self.iridescence_ior))
+        if isinstance(self.anisotropy_rotation, bool) or not isinstance(self.anisotropy_rotation, (int, float)) or not math.isfinite(float(self.anisotropy_rotation)):
+            raise ValueError("anisotropy_rotation must be a finite number in radians")
+        object.__setattr__(self, "anisotropy_rotation", float(self.anisotropy_rotation))
         if self.attenuation_distance is None:
             object.__setattr__(self, "attenuation_distance", math.inf)
         else:
@@ -495,6 +506,7 @@ class Material:
             "thickness_texture",
             "iridescence_texture",
             "iridescence_thickness_texture",
+            "anisotropy_texture",
         ):
             object.__setattr__(self, attr, _coerce_texture(getattr(self, attr), attr))
         if not isinstance(self.uv_transform, UVTransform):
@@ -516,6 +528,7 @@ class Material:
             "thickness_uv_transform",
             "iridescence_uv_transform",
             "iridescence_thickness_uv_transform",
+            "anisotropy_uv_transform",
         ):
             uv_val = getattr(self, uv_attr)
             if uv_val is not None and not isinstance(uv_val, UVTransform):
@@ -537,6 +550,7 @@ class Material:
             "thickness_uv_set",
             "iridescence_uv_set",
             "iridescence_thickness_uv_set",
+            "anisotropy_uv_set",
         ):
             object.__setattr__(self, set_attr, _validate_uv_set(getattr(self, set_attr), set_attr))
 
@@ -553,6 +567,17 @@ class Material:
         if not math.isfinite(d) or d <= 0.0:
             return (0.0, 0.0, 0.0)
         return tuple(-math.log(max(float(c), 1e-6)) / d for c in self.attenuation_color)
+
+    def dispersive_iors(self) -> tuple[float, float, float]:
+        """Return Khronos KHR_materials_dispersion Fraunhofer (R, G, B) indices of refraction clamped >= 1.0."""
+        if self.ior == 0.0:
+            return (0.0, 0.0, 0.0)
+        half_spread = (float(self.ior) - 1.0) * 0.025 * float(self.dispersion)
+        return (
+            max(1.0, float(self.ior) - half_spread),
+            max(1.0, float(self.ior)),
+            max(1.0, float(self.ior) + half_spread),
+        )
 
     def effective_uv_transforms(self) -> tuple[UVTransform, ...]:
         default_uv = self.uv_transform
@@ -573,6 +598,7 @@ class Material:
             self.thickness_uv_transform if self.thickness_uv_transform is not None else default_uv,
             self.iridescence_uv_transform if self.iridescence_uv_transform is not None else default_uv,
             self.iridescence_thickness_uv_transform if self.iridescence_thickness_uv_transform is not None else default_uv,
+            self.anisotropy_uv_transform if self.anisotropy_uv_transform is not None else default_uv,
         )
 
     def effective_uv_sets(self) -> tuple[int, ...]:
@@ -593,6 +619,7 @@ class Material:
             self.thickness_uv_set,
             self.iridescence_uv_set,
             self.iridescence_thickness_uv_set,
+            self.anisotropy_uv_set,
         )
 
     def linear_rgb(self):

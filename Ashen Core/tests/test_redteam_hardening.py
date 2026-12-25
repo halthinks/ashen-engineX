@@ -703,8 +703,8 @@ class RendererAndPipelineHardeningTests(unittest.TestCase):
                 Material("#ffffff", specular_color=bad_spec_col)
         # Valid HDR specular_color > 1.0 and hex sheen_color are accepted
         m_ok = Material("#222222", sheen_color="#3388ff", sheen_roughness=0.4, specular=0.8, specular_color=(2.0, 1.5, 1.0))
-        self.assertEqual(len(m_ok.effective_uv_transforms()), 16)
-        self.assertEqual(len(m_ok.effective_uv_sets()), 16)
+        self.assertEqual(len(m_ok.effective_uv_transforms()), 17)
+        self.assertEqual(len(m_ok.effective_uv_sets()), 17)
 
         # GLB extension parser fail-closed checks
         pos = np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], dtype="<f4").tobytes()
@@ -786,6 +786,63 @@ class RendererAndPipelineHardeningTests(unittest.TestCase):
             self.assertTrue(ss.local_folder(real_d).is_dir())
             with self.assertRaises(ValueError):
                 ss.local_folder(sym_d)
+
+
+    def test_anisotropy_and_dispersion_redteam_validation(self):
+        # Material fail-closed guards for anisotropy, anisotropy_rotation, and dispersion
+        for bad_aniso in (True, -0.01, 1.01, float("nan"), float("inf"), "0.5"):
+            with self.assertRaises(ValueError):
+                Material("#ffffff", anisotropy=bad_aniso)
+        for bad_rot in (False, float("nan"), float("inf"), float("-inf"), "1.0"):
+            with self.assertRaises(ValueError):
+                Material("#ffffff", anisotropy_rotation=bad_rot)
+        for bad_disp in (True, -0.001, float("nan"), float("inf"), "0.3"):
+            with self.assertRaises(ValueError):
+                Material("#ffffff", dispersion=bad_disp)
+
+        # Negative and >2*pi finite radian rotations are valid per Khronos spec
+        m_valid = Material("#cccccc", anisotropy=0.8, anisotropy_rotation=-4.5, dispersion=1.25)
+        self.assertAlmostEqual(m_valid.anisotropy_rotation, -4.5)
+        self.assertAlmostEqual(m_valid.dispersion, 1.25)
+
+        pos = np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], dtype="<f4").tobytes()
+        bin_blob = pos + b"\x00" * ((4 - len(pos) % 4) % 4)
+
+        def _make_glb(ext_dict):
+            g = {
+                "asset": {"version": "2.0"},
+                "scene": 0,
+                "scenes": [{"nodes": [0]}],
+                "nodes": [{"mesh": 0}],
+                "materials": [{"extensions": ext_dict}],
+                "meshes": [{"primitives": [{"attributes": {"POSITION": 0}, "material": 0}]}],
+                "bufferViews": [{"buffer": 0, "byteOffset": 0, "byteLength": len(pos)}],
+                "accessors": [{"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3", "min": [0, 0, 0], "max": [1, 1, 0]}],
+                "buffers": [{"byteLength": len(bin_blob)}],
+            }
+            jb = json.dumps(g).encode("utf-8")
+            jb += b" " * ((4 - len(jb) % 4) % 4)
+            return (
+                struct.pack("<4sII", b"glTF", 2, 12 + 8 + len(jb) + 8 + len(bin_blob))
+                + struct.pack("<II", len(jb), 0x4E4F534A) + jb
+                + struct.pack("<II", len(bin_blob), 0x004E4942) + bin_blob
+            )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            for idx_bad, bad_ext in enumerate([
+                {"KHR_materials_anisotropy": "bad"},
+                {"KHR_materials_anisotropy": {"anisotropyStrength": -0.1}},
+                {"KHR_materials_anisotropy": {"anisotropyStrength": 1.2}},
+                {"KHR_materials_anisotropy": {"anisotropyStrength": True}},
+                {"KHR_materials_anisotropy": {"anisotropyRotation": False}},
+                {"KHR_materials_dispersion": []},
+                {"KHR_materials_dispersion": {"dispersion": -0.05}},
+                {"KHR_materials_dispersion": {"dispersion": True}},
+            ]):
+                p_bad = Path(tmp) / f"bad_v027_{idx_bad}.glb"
+                p_bad.write_bytes(_make_glb(bad_ext))
+                with self.assertRaises(ValueError):
+                    load_glb(p_bad)
 
 
 if __name__ == "__main__":

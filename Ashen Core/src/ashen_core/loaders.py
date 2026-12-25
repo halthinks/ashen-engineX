@@ -1,4 +1,4 @@
-# Added in 2026 by halthinks (ashen-engineX 0.2.6): hardened OBJ, STL, binary glTF 2.0 (GLB + TANGENT VEC4 + TEXCOORD_1 + KHR_texture_transform + KHR_materials_clearcoat + KHR_materials_emissive_strength + KHR_materials_ior + KHR_materials_transmission + KHR_materials_sheen + KHR_materials_specular + KHR_lights_punctual), and HDR (.hdr / .exr) loaders.
+# Added in 2026 by halthinks (ashen-engineX 0.2.7): hardened OBJ, STL, binary glTF 2.0 (GLB + TANGENT VEC4 + TEXCOORD_1 + KHR_texture_transform + KHR_materials_clearcoat + KHR_materials_emissive_strength + KHR_materials_ior + KHR_materials_transmission + KHR_materials_sheen + KHR_materials_specular + KHR_lights_punctual), and HDR (.hdr / .exr) loaders.
 """Native 3D mesh and HDR environment map loaders for Ashen Core (OBJ, STL, GLB, HDR, EXR)."""
 from __future__ import annotations
 
@@ -50,6 +50,8 @@ SUPPORTED_GLTF_EXTENSIONS = frozenset({
     "KHR_materials_volume",
     "KHR_materials_unlit",
     "KHR_materials_iridescence",
+    "KHR_materials_anisotropy",
+    "KHR_materials_dispersion",
     "KHR_lights_punctual",
 })
 
@@ -1216,6 +1218,12 @@ def load_glb(
         irid_tex = irid_thick_tex = None
         irid_uv = irid_thick_uv = None
         irid_tc = irid_thick_tc = 0
+        aniso_val = 0.0
+        aniso_rot = 0.0
+        aniso_tex = None
+        aniso_uv = None
+        aniso_tc = 0
+        disp_val = 0.0
 
         if "extensions" in m:
             ext = m["extensions"]
@@ -1381,13 +1389,36 @@ def load_glb(
                 irid_tex, irid_uv, irid_tc = _texture_for(ir.get("iridescenceTexture"), "iridescenceTexture")
                 irid_thick_tex, irid_thick_uv, irid_thick_tc = _texture_for(ir.get("iridescenceThicknessTexture"), "iridescenceThicknessTexture")
 
+            if "KHR_materials_anisotropy" in ext:
+                an = ext["KHR_materials_anisotropy"]
+                if not isinstance(an, dict):
+                    raise ValueError("GLB KHR_materials_anisotropy must be an object")
+                raw_as = an.get("anisotropyStrength", 0.0)
+                if isinstance(raw_as, bool) or not isinstance(raw_as, (int, float)) or not math.isfinite(float(raw_as)) or not (0.0 <= float(raw_as) <= 1.0):
+                    raise ValueError("GLB KHR_materials_anisotropy.anisotropyStrength must be finite and lie in [0, 1]")
+                aniso_val = float(raw_as)
+                raw_ar = an.get("anisotropyRotation", 0.0)
+                if isinstance(raw_ar, bool) or not isinstance(raw_ar, (int, float)) or not math.isfinite(float(raw_ar)):
+                    raise ValueError("GLB KHR_materials_anisotropy.anisotropyRotation must be a finite number")
+                aniso_rot = float(raw_ar)
+                aniso_tex, aniso_uv, aniso_tc = _texture_for(an.get("anisotropyTexture"), "anisotropyTexture")
+
+            if "KHR_materials_dispersion" in ext:
+                dp = ext["KHR_materials_dispersion"]
+                if not isinstance(dp, dict):
+                    raise ValueError("GLB KHR_materials_dispersion must be an object")
+                raw_dp = dp.get("dispersion", 0.0)
+                if isinstance(raw_dp, bool) or not isinstance(raw_dp, (int, float)) or not math.isfinite(float(raw_dp)) or float(raw_dp) < 0.0:
+                    raise ValueError("GLB KHR_materials_dispersion.dispersion must be finite and nonnegative")
+                disp_val = float(raw_dp)
+
         explicit_uvs = [
             u
             for u in (
                 base_uv, mr_uv, norm_uv, em_uv, occ_uv,
                 cc_uv, cc_rough_uv, cc_norm_uv, trans_uv,
                 sheen_col_uv, sheen_rough_uv, spec_col_uv, spec_uv,
-                thick_uv, irid_uv, irid_thick_uv,
+                thick_uv, irid_uv, irid_thick_uv, aniso_uv,
             )
             if u is not None
         ]
@@ -1470,6 +1501,12 @@ def load_glb(
             iridescence_thickness_uv_transform=irid_thick_uv if irid_thick_tex is not None else None,
             iridescence_uv_set=irid_tc if irid_tex is not None else 0,
             iridescence_thickness_uv_set=irid_thick_tc if irid_thick_tex is not None else 0,
+            anisotropy=aniso_val,
+            anisotropy_rotation=aniso_rot,
+            anisotropy_texture=aniso_tex,
+            anisotropy_uv_transform=aniso_uv if aniso_tex is not None else None,
+            anisotropy_uv_set=aniso_tc if aniso_tex is not None else 0,
+            dispersion=disp_val,
         )
         decoded_materials[idx] = built
         return built

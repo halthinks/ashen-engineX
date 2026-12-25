@@ -164,7 +164,7 @@ class PbrAndLoaderTests(unittest.TestCase):
     def test_version_and_pbr_sequence(self):
         import ashen_core
         from ashen_core import render_sequence
-        self.assertEqual(ashen_core.__version__, "0.2.6")
+        self.assertEqual(ashen_core.__version__, "0.2.7")
         scene = Scene(pbr=True, exposure=1.1)
         scene.add(box(1.0, 1.0, 1.0), Material("#d6a856", roughness=0.25, metallic=0.9, clearcoat=0.5))
         with tempfile.TemporaryDirectory() as tmp, Renderer(96, 64, shadow_size=128, samples=1) as renderer:
@@ -1905,6 +1905,263 @@ class PbrAndLoaderTests(unittest.TestCase):
                 # Non-neutral chromatic interference (R, G, B diverge strongly) AND left vs right thickness bands differ significantly!
                 self.assertGreater(int(np.ptp(left_film)) + int(np.ptp(right_film)), 45)
                 self.assertGreater(int(np.abs(left_film - right_film).max()), 35)
+
+
+    def test_khr_materials_anisotropy_brushed_metal_rotation_and_texture(self):
+        from PIL import Image
+        import io as _io
+
+        with tempfile.TemporaryDirectory() as tmp:
+            # 16x16 linear anisotropyTexture:
+            # Left half (.rg = (255, 128) -> +X tangent, .b = 255 -> strength 1.0)
+            # Right half (.rg = (128, 255) -> +Y bitangent, .b = 255 -> strength 1.0)
+            an_arr = np.zeros((16, 16, 3), dtype=np.uint8)
+            an_arr[:, :8, :] = [255, 128, 255]
+            an_arr[:, 8:, :] = [128, 255, 255]
+            abuf = _io.BytesIO()
+            Image.fromarray(an_arr, mode="RGB").save(abuf, format="PNG")
+            an_png = abuf.getvalue()
+
+            pos = np.array([[-1.2, -1.2, 0.0], [1.2, -1.2, 0.0], [1.2, 1.2, 0.0], [-1.2, 1.2, 0.0]], dtype="<f4").tobytes()
+            nrm = np.array([[0.0, 0.0, 1.0]] * 4, dtype="<f4").tobytes()
+            uvs = np.array([[0.0, 1.0], [1.0, 1.0], [1.0, 0.0], [0.0, 0.0]], dtype="<f4").tobytes()
+            tan = np.array([[1.0, 0.0, 0.0, 1.0]] * 4, dtype="<f4").tobytes()
+            idx = np.array([0, 1, 2, 0, 2, 3], dtype="<u2").tobytes()
+            idx_pad = idx + b"\x00" * ((4 - len(idx) % 4) % 4)
+            png_off = len(pos) + len(nrm) + len(uvs) + len(tan) + len(idx_pad)
+            bin_blob = pos + nrm + uvs + tan + idx_pad + an_png
+            bin_blob += b"\x00" * ((4 - len(bin_blob) % 4) % 4)
+
+            gltf = {
+                "asset": {"version": "2.0"},
+                "extensionsUsed": ["KHR_materials_anisotropy"],
+                "extensionsRequired": ["KHR_materials_anisotropy"],
+                "scene": 0,
+                "scenes": [{"nodes": [0]}],
+                "nodes": [{"mesh": 0}],
+                "materials": [{
+                    "pbrMetallicRoughness": {
+                        "baseColorFactor": [0.90, 0.90, 0.92, 1.0],
+                        "metallicFactor": 1.0,
+                        "roughnessFactor": 0.14,
+                    },
+                    "extensions": {
+                        "KHR_materials_anisotropy": {
+                            "anisotropyStrength": 0.92,
+                            "anisotropyRotation": 0.0,
+                            "anisotropyTexture": {"index": 0},
+                        }
+                    },
+                }],
+                "textures": [{"source": 0}],
+                "images": [{"bufferView": 5, "mimeType": "image/png"}],
+                "meshes": [{"primitives": [{"attributes": {"POSITION": 0, "NORMAL": 1, "TEXCOORD_0": 2, "TANGENT": 3}, "indices": 4, "material": 0}]}],
+                "bufferViews": [
+                    {"buffer": 0, "byteOffset": 0, "byteLength": len(pos)},
+                    {"buffer": 0, "byteOffset": len(pos), "byteLength": len(nrm)},
+                    {"buffer": 0, "byteOffset": len(pos) + len(nrm), "byteLength": len(uvs)},
+                    {"buffer": 0, "byteOffset": len(pos) + len(nrm) + len(uvs), "byteLength": len(tan)},
+                    {"buffer": 0, "byteOffset": len(pos) + len(nrm) + len(uvs) + len(tan), "byteLength": len(idx)},
+                    {"buffer": 0, "byteOffset": png_off, "byteLength": len(an_png)},
+                ],
+                "accessors": [
+                    {"bufferView": 0, "componentType": 5126, "count": 4, "type": "VEC3", "min": [-1.2, -1.2, 0.0], "max": [1.2, 1.2, 0.0]},
+                    {"bufferView": 1, "componentType": 5126, "count": 4, "type": "VEC3"},
+                    {"bufferView": 2, "componentType": 5126, "count": 4, "type": "VEC2"},
+                    {"bufferView": 3, "componentType": 5126, "count": 4, "type": "VEC4"},
+                    {"bufferView": 4, "componentType": 5123, "count": 6, "type": "SCALAR"},
+                ],
+                "buffers": [{"byteLength": len(bin_blob)}],
+            }
+            jb = json.dumps(gltf).encode("utf-8")
+            jb += b" " * ((4 - len(jb) % 4) % 4)
+            glb_path = Path(tmp) / "anisotropy_metal.glb"
+            glb_path.write_bytes(
+                struct.pack("<4sII", b"glTF", 2, 12 + 8 + len(jb) + 8 + len(bin_blob))
+                + struct.pack("<II", len(jb), 0x4E4F534A) + jb
+                + struct.pack("<II", len(bin_blob), 0x004E4942) + bin_blob
+            )
+
+            parts = load_glb(glb_path, y_up_to_z_up=False)
+            quad_mesh, aniso_mat = parts[0]
+            self.assertIn("KHR_materials_anisotropy", ashen_core.SUPPORTED_GLTF_EXTENSIONS)
+            self.assertAlmostEqual(aniso_mat.anisotropy, 0.92, places=5)
+            self.assertAlmostEqual(aniso_mat.anisotropy_rotation, 0.0, places=5)
+            self.assertIsNotNone(aniso_mat.anisotropy_texture)
+
+            with Renderer(128, 128, shadow_size=256, samples=1) as renderer:
+                # Place camera on +Z and sun tilted along +Y (so H has strong +Y component, BdotH != 0, TdotH ~ 0):
+                # Left half (aniso T = +X, so at along +X, ab=0.02 along +Y): ab*TdotH ~ 0, at*BdotH = big -> wide streak along X, dim at +Y tilt?
+                # Wait: D_GGX_anisotropic has f = (ab * TdotH, at * BdotH, a2 * NdotH).
+                # When H tilts along +Y (TdotH = 0, BdotH = 0.45):
+                #   Left half (aniso T = +X -> at=0.85, ab=0.02): f.y = 0.85 * 0.45 = 0.382 -> w2 = a2 / f^2 is SMALL (narrow along +Y, wide along +X)!
+                #   Right half (aniso T = +Y -> anisotropicT = +Y, anisotropicB = -X): TdotH = 0.45, BdotH = 0 -> f.x = ab * 0.45 = 0.009 -> w2 is HUGE (elongated highlight stretches along +Y)!
+                cam = Camera.look_at((0.0, -0.01, 2.8), (0.0, 0.0, 0.0), fov=45.0)
+                sun_y = Sun(direction=(0.0, 0.72, 0.69), power=6.0, color=(1.0, 1.0, 1.0))
+                sc0 = Scene(sun=sun_y, ambient=0.0, fog=0.0, horizon=(0.0, 0.0, 0.0), zenith=(0.0, 0.0, 0.0), pbr=True, fill_power=0.0)
+                sc0.add(quad_mesh, aniso_mat)
+                img0 = renderer.render(sc0, cam)
+                left0 = int(img0[46, 52].mean())
+                right0 = int(img0[46, 76].mean())
+                self.assertGreater(right0, left0 + 75)
+
+                # Rotate anisotropy by pi/2 radians counter-clockwise: left and right orientations swap!
+                from dataclasses import replace as _replace
+                mat_rot = _replace(aniso_mat, anisotropy_rotation=math.pi * 0.5)
+                sc_rot = Scene(sun=sun_y, ambient=0.0, fog=0.0, horizon=(0.0, 0.0, 0.0), zenith=(0.0, 0.0, 0.0), pbr=True, fill_power=0.0)
+                sc_rot.add(quad_mesh, mat_rot)
+                img_rot = renderer.render(sc_rot, cam)
+                left_rot = int(img_rot[46, 52].mean())
+                right_rot = int(img_rot[46, 76].mean())
+                self.assertGreater(left_rot, right_rot + 75)
+
+                # Untangented procedural cylinder with anisotropy renders finite non-NaN brushed highlights
+                sc_cyl = Scene(sun=Sun(direction=(0.5, -0.6, 0.62), power=3.5), ambient=0.15, fog=0.0, pbr=True)
+                sc_cyl.add(cylinder(0.8, 1.4, sides=36), Material("#cccccc", roughness=0.18, metallic=1.0, anisotropy=0.85))
+                img_cyl = renderer.render(sc_cyl, Camera.look_at((0.0, -2.8, 1.1), (0.0, 0.0, 0.7), fov=40.0))
+                self.assertTrue(np.isfinite(img_cyl).all())
+                self.assertGreater(int(img_cyl.max()), 150)
+
+    def test_khr_materials_dispersion_chromatic_refraction_and_volume(self):
+        # Verify Khronos Fraunhofer RGB IOR formula halfSpread = (ior - 1.0) * 0.025 * dispersion
+        m_disp = Material("#ffffff", ior=1.8, transmission=1.0, dispersion=1.6)
+        r_ior, g_ior, b_ior = m_disp.dispersive_iors()
+        # halfSpread = 0.8 * 0.025 * 1.6 = 0.032
+        self.assertAlmostEqual(r_ior, 1.8 - 0.032, places=6)
+        self.assertAlmostEqual(g_ior, 1.8, places=6)
+        self.assertAlmostEqual(b_ior, 1.8 + 0.032, places=6)
+        # Extreme dispersion clamps Red IOR >= 1.0 per Khronos spec
+        self.assertEqual(Material("#ffffff", ior=1.1, dispersion=500.0).dispersive_iors()[0], 1.0)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            # Tilted refractive glass wedge/pane in front of a bright vertical white slit on pitch-black background
+            pos = np.array([[-1.2, -1.2, 0.0], [1.2, -1.2, 0.0], [1.2, 1.2, 0.0], [-1.2, 1.2, 0.0]], dtype="<f4").tobytes()
+            # Tilted normal pointing toward (-0.60, 0.0, 0.80) so rays refract horizontally in +X with Blue bending further than Red!
+            nrm = np.array([[-0.60, 0.0, 0.80]] * 4, dtype="<f4").tobytes()
+            idx = np.array([0, 1, 2, 0, 2, 3], dtype="<u2").tobytes()
+            bin_blob = pos + nrm + idx + b"\x00" * ((4 - len(idx) % 4) % 4)
+
+            gltf = {
+                "asset": {"version": "2.0"},
+                "extensionsUsed": [
+                    "KHR_materials_ior",
+                    "KHR_materials_transmission",
+                    "KHR_materials_volume",
+                    "KHR_materials_dispersion",
+                ],
+                "extensionsRequired": [
+                    "KHR_materials_ior",
+                    "KHR_materials_transmission",
+                    "KHR_materials_volume",
+                    "KHR_materials_dispersion",
+                ],
+                "scene": 0,
+                "scenes": [{"nodes": [0]}],
+                "nodes": [{"mesh": 0}],
+                "materials": [{
+                    "pbrMetallicRoughness": {"baseColorFactor": [1.0, 1.0, 1.0, 1.0], "metallicFactor": 0.0, "roughnessFactor": 0.045},
+                    "extensions": {
+                        "KHR_materials_ior": {"ior": 1.90},
+                        "KHR_materials_transmission": {"transmissionFactor": 1.0},
+                        "KHR_materials_volume": {"thicknessFactor": 1.4},
+                        "KHR_materials_dispersion": {"dispersion": 4.0},
+                    },
+                }],
+                "meshes": [{"primitives": [{"attributes": {"POSITION": 0, "NORMAL": 1}, "indices": 2, "material": 0}]}],
+                "bufferViews": [
+                    {"buffer": 0, "byteOffset": 0, "byteLength": len(pos)},
+                    {"buffer": 0, "byteOffset": len(pos), "byteLength": len(nrm)},
+                    {"buffer": 0, "byteOffset": len(pos) + len(nrm), "byteLength": len(idx)},
+                ],
+                "accessors": [
+                    {"bufferView": 0, "componentType": 5126, "count": 4, "type": "VEC3", "min": [-1.2, -1.2, 0.0], "max": [1.2, 1.2, 0.0]},
+                    {"bufferView": 1, "componentType": 5126, "count": 4, "type": "VEC3"},
+                    {"bufferView": 2, "componentType": 5123, "count": 6, "type": "SCALAR"},
+                ],
+                "buffers": [{"byteLength": len(bin_blob)}],
+            }
+            jb = json.dumps(gltf).encode("utf-8")
+            jb += b" " * ((4 - len(jb) % 4) % 4)
+            glb_path = Path(tmp) / "prism_dispersion.glb"
+            glb_path.write_bytes(
+                struct.pack("<4sII", b"glTF", 2, 12 + 8 + len(jb) + 8 + len(bin_blob))
+                + struct.pack("<II", len(jb), 0x4E4F534A) + jb
+                + struct.pack("<II", len(bin_blob), 0x004E4942) + bin_blob
+            )
+
+            parts = load_glb(glb_path, y_up_to_z_up=False)
+            prism_mesh, prism_mat = parts[0]
+            self.assertIn("KHR_materials_dispersion", ashen_core.SUPPORTED_GLTF_EXTENSIONS)
+            self.assertAlmostEqual(prism_mat.dispersion, 4.0, places=5)
+
+            from dataclasses import replace as _replace
+            achromatic_mat = _replace(prism_mat, dispersion=0.0)
+
+            with Renderer(160, 96, shadow_size=256, samples=1) as renderer:
+                cam = Camera.look_at((0.0, -0.01, 2.8), (0.0, 0.0, 0.0), fov=45.0)
+                slit_mat = Material("#ffffff", unlit=True)
+
+                sc_disp = Scene(sun=Sun(power=0.0), ambient=0.0, fog=0.0, horizon=(0.0, 0.0, 0.0), zenith=(0.0, 0.0, 0.0), pbr=True, fill_power=0.0)
+                sc_disp.add(box(0.22, 2.2, 0.08), slit_mat, position=(0.35, 0.0, -1.0), casts_shadow=False)
+                sc_disp.add(prism_mesh, prism_mat, position=(0.0, 0.0, 0.0))
+                row_disp = renderer.render(sc_disp, cam)[48].astype(int)
+
+                sc_achrom = Scene(sun=Sun(power=0.0), ambient=0.0, fog=0.0, horizon=(0.0, 0.0, 0.0), zenith=(0.0, 0.0, 0.0), pbr=True, fill_power=0.0)
+                sc_achrom.add(box(0.22, 2.2, 0.08), slit_mat, position=(0.35, 0.0, -1.0), casts_shadow=False)
+                sc_achrom.add(prism_mesh, achromatic_mat, position=(0.0, 0.0, 0.0))
+                row_achrom = renderer.render(sc_achrom, cam)[48].astype(int)
+
+                # Dispersive prism splits the white slit into strong Red-dominant (R - B > 90) and Blue-dominant (B - R > 90) fringes,
+                # whereas dispersion=0.0 stays achromatic across the entire scanline (|R - B| < 5)!
+                rb_diff_disp = row_disp[:, 0] - row_disp[:, 2]
+                rb_diff_achrom = np.abs(row_achrom[:, 0] - row_achrom[:, 2])
+                self.assertGreater(int(rb_diff_disp.max()), 90)
+                self.assertLess(int(rb_diff_disp.min()), -90)
+                self.assertLess(int(rb_diff_achrom.max()), 5)
+
+    def test_16_sampler_opengl_core_ceiling_and_orm_packing(self):
+        import re as _re
+        from importlib.resources import files as _pkg_files
+
+        frag_src = _pkg_files("ashen_core").joinpath("shaders/surface.frag").read_text(encoding="utf-8")
+        samplers = _re.findall(r"^\s*uniform\s+sampler2D\s+(\w+)\s*;", frag_src, flags=_re.MULTILINE)
+        self.assertLessEqual(len(samplers), 16, f"OpenGL 3.3 / macOS 4.1 Core strictly caps fragment samplers at 16; found {len(samplers)}: {samplers}")
+        self.assertEqual(len(ashen_core.SUPPORTED_GLTF_EXTENSIONS), 13)
+
+        # Verify distinct occlusion_texture (8x8) + metallic_roughness_texture (16x16) + anisotropy_texture (16x16) coexist without crosstalk
+        occ_px = np.zeros((8, 8, 3), dtype=np.uint8)
+        occ_px[:, :4, 0] = 20    # left half occluded (.r = 20)
+        occ_px[:, 4:, 0] = 255   # right half unoccluded (.r = 255)
+        mr_px = np.zeros((16, 16, 3), dtype=np.uint8)
+        mr_px[:, :, 1] = 220     # high roughness (.g = 220)
+        mr_px[:, :, 2] = 0       # dielectric (.b = 0)
+        an_px = np.full((16, 16, 3), [255, 128, 255], dtype=np.uint8)
+
+        occ_tm = TextureMap(8, 8, 3, occ_px.tobytes())
+        mr_tm = TextureMap(16, 16, 3, mr_px.tobytes())
+        an_tm = TextureMap(16, 16, 3, an_px.tobytes())
+        pos = np.array([
+            [-1.0, -1.0, 0.0], [1.0, -1.0, 0.0], [1.0, 1.0, 0.0],
+            [-1.0, -1.0, 0.0], [1.0, 1.0, 0.0], [-1.0, 1.0, 0.0],
+        ], dtype=np.float32)
+        nrm = np.array([[0.0, 0.0, 1.0]] * 6, dtype=np.float32)
+        uv0 = np.array([[0.0, 1.0], [1.0, 1.0], [1.0, 0.0], [0.0, 1.0], [1.0, 0.0], [0.0, 0.0]], dtype=np.float32)
+        mesh = Mesh(pos, nrm, uvs=uv0).compute_tangents()
+        mat = Material(
+            "#e8e8e8",
+            roughness=1.0,
+            metallic=0.0,
+            occlusion_texture=occ_tm,
+            occlusion_strength=1.0,
+            metallic_roughness_texture=mr_tm,
+            anisotropy=0.75,
+            anisotropy_texture=an_tm,
+        )
+        with Renderer(96, 96, shadow_size=128, samples=1) as renderer:
+            sc = Scene(sun=Sun(power=0.0), ambient=0.85, fog=0.0, pbr=True, fill_power=0.0)
+            sc.add(mesh, mat)
+            img = renderer.render(sc, Camera.look_at((0.0, -0.01, 2.5), (0.0, 0.0, 0.0), fov=45.0))
+            self.assertGreater(int(img[48, 68].mean()), int(img[48, 28].mean()) + 55)
 
 
 if __name__ == "__main__":
