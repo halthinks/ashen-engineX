@@ -1,5 +1,5 @@
-# Modified in 2026 by halthinks (ashen-engineX 0.2.4) from Ashen Core 0.1.0rc6:
-# exported TextureMap, EnvironmentMap, UVTransform, PunctualLight, MAX_PUNCTUAL_LIGHTS, GlbAsset, SUPPORTED_GLTF_EXTENSIONS, load_obj, load_stl, load_glb, load_hdr, load_exr, load_environment, render_video, and encode_mp4; bumped __version__ to 0.2.4.
+# Modified in 2026 by halthinks (ashen-engineX 0.2.5) from Ashen Core 0.1.0rc6:
+# exported TextureMap, EnvironmentMap, UVTransform, PunctualLight, MAX_PUNCTUAL_LIGHTS, GlbAsset, SUPPORTED_GLTF_EXTENSIONS, load_obj, load_stl, load_glb, load_hdr, load_exr, load_environment, render_video, and encode_mp4; bumped __version__ to 0.2.5.
 """Small 3D graphics engine for calm architectural and sculptural worlds."""
 from .geometry import box, cylinder, lathe, prism, ring, triangles
 from .loaders import (
@@ -28,7 +28,7 @@ from .scene import (
     UVTransform,
 )
 
-__version__ = "0.2.4"
+__version__ = "0.2.5"
 __all__ = [
     "Camera", "EnvironmentMap", "GlbAsset", "Instance", "MAX_PUNCTUAL_LIGHTS",
     "Material", "Mesh", "PunctualLight", "Renderer", "Scene", "Sun",

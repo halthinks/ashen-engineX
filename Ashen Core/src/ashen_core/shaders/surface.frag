@@ -1,5 +1,5 @@
 #version 330
-// Modified in 2026 by halthinks (ashen-engineX 0.2.4) from Ashen Core 0.1.0rc6: added Cook-Torrance GGX PBR, MikkTSpace VEC4 TANGENT normal mapping, KHR_materials_ior + KHR_materials_transmission dielectric glass refraction, dual-normal clearcoat + KHR_materials_clearcoat/emissive_strength, KHR_lights_punctual directional/point/spot lights, TEXCOORD_0/1 AO/PBR/KHR_texture_transform textures, HDR equirectangular IBL, and ACES filmic tone mapping.
+// Modified in 2026 by halthinks (ashen-engineX 0.2.5) from Ashen Core 0.1.0rc6: added Cook-Torrance GGX PBR, MikkTSpace VEC4 TANGENT normal mapping, KHR_materials_ior + KHR_materials_transmission dielectric glass refraction, KHR_materials_sheen Charlie microfiber cloth & KHR_materials_specular dielectric F0/F90 tinting, dual-normal clearcoat + KHR_materials_clearcoat/emissive_strength, KHR_lights_punctual directional/point/spot lights, TEXCOORD_0/1 AO/PBR/KHR_texture_transform textures, HDR equirectangular IBL, and ACES filmic tone mapping.
 in vec3 world_pos;
 in vec3 world_normal;
 in vec2 tex_uv;
@@ -30,8 +30,12 @@ uniform sampler2D clearcoat_roughness_map;
 uniform sampler2D clearcoat_normal_map;
 uniform sampler2D transmission_map;
 uniform sampler2D scene_grab_map;
+uniform sampler2D sheen_map;
+uniform sampler2D specular_map;
 uniform ivec4 tex_flags;
 uniform ivec3 coat_tex_flags;
+uniform ivec2 sheen_tex_flags;
+uniform ivec2 spec_tex_flags;
 uniform int has_occlusion_map;
 uniform int has_transmission_map;
 uniform int has_scene_grab;
@@ -39,14 +43,18 @@ uniform float grab_max_mip;
 uniform float ior_value;
 uniform float dielectric_f0;
 uniform float transmission_factor;
+uniform vec3 sheen_color_factor;
+uniform float sheen_roughness_factor;
+uniform float specular_factor;
+uniform vec3 specular_color_factor;
 uniform int has_env_map;
 uniform int env_background_on;
 uniform float env_intensity;
 uniform float env_rot_rad;
 uniform float env_max_mip;
-uniform vec4 uv_mat[9];
-uniform vec2 uv_off[9];
-uniform int uv_set[9];
+uniform vec4 uv_mat[13];
+uniform vec2 uv_off[13];
+uniform int uv_set[13];
 uniform float normal_scale;
 uniform float clearcoat_normal_scale;
 uniform float occlusion_strength;
@@ -218,12 +226,31 @@ float geometry_smith(float ndv, float ndl, float roughness) {
     return geometry_schlick_ggx(ndv, roughness) * geometry_schlick_ggx(ndl, roughness);
 }
 
-vec3 fresnel_schlick(float cos_theta, vec3 f0) {
-    return f0 + (1.0 - f0) * pow(clamp(1.0 - cos_theta, 0.0, 1.0), 5.0);
+vec3 fresnel_schlick_f90(float cos_theta, vec3 f0, float f90) {
+    return f0 + (vec3(f90) - f0) * pow(clamp(1.0 - cos_theta, 0.0, 1.0), 5.0);
 }
 
-vec3 fresnel_schlick_roughness(float cos_theta, vec3 f0, float roughness) {
-    return f0 + (max(vec3(1.0 - roughness), f0) - f0) * pow(clamp(1.0 - cos_theta, 0.0, 1.0), 5.0);
+vec3 fresnel_schlick_roughness_f90(float cos_theta, vec3 f0, float roughness, float f90) {
+    return f0 + (max(vec3(f90 * (1.0 - roughness)), f0) - f0) * pow(clamp(1.0 - cos_theta, 0.0, 1.0), 5.0);
+}
+
+float distribution_charlie(float sheen_roughness, float ndh) {
+    float alpha = max(sheen_roughness * sheen_roughness, 0.0049);
+    float inv_alpha = 1.0 / alpha;
+    float cos2h = ndh * ndh;
+    float sin2h = max(1.0 - cos2h, 0.0078125);
+    return (2.0 + inv_alpha) * pow(sin2h, inv_alpha * 0.5) / (2.0 * PI);
+}
+
+float visibility_sheen(float ndl, float ndv) {
+    return clamp(1.0 / max(4.0 * (ndl + ndv - ndl * ndv), 1e-4), 0.0, 4.0);
+}
+
+float sheen_directional_albedo(float cos_theta, float sheen_roughness) {
+    float c = 1.0 - clamp(cos_theta, 0.0, 1.0);
+    float c3 = c * c * c;
+    float r = clamp(sheen_roughness, 0.07, 1.0);
+    return clamp(0.04 * r + (0.42 + 0.35 * (1.0 - r)) * c3, 0.0, 1.0);
 }
 
 vec3 sample_studio_ibl(vec3 r, float roughness, vec3 key_dir, vec3 key_col, vec3 fill_dir, vec3 fill_col) {
@@ -246,7 +273,10 @@ vec3 sample_studio_ibl(vec3 r, float roughness, vec3 key_dir, vec3 key_col, vec3
 
 vec3 evaluate_pbr_light(
     vec3 n, vec3 n_coat, vec3 v, vec3 l, vec3 l_radiance,
-    vec3 base, float roughness, float metallic, float trans, float f0_dielectric, float coat, float coat_rough
+    vec3 base, float roughness, float metallic, float trans,
+    vec3 f0, float f90,
+    vec3 sheen_col, float sheen_rough, bool has_sheen,
+    float coat, float coat_rough
 ) {
     vec3 out_rad = vec3(0.0);
     float ndl = max(dot(n, l), 0.0);
@@ -256,20 +286,30 @@ vec3 evaluate_pbr_light(
         float ndh = max(dot(n, h), 0.0);
         float hdv = max(dot(h, v), 0.0);
 
-        vec3 f0 = mix(vec3(f0_dielectric), base, metallic);
         float d = distribution_ggx(ndh, roughness);
         float g = geometry_smith(ndv, ndl, roughness);
-        vec3 f = fresnel_schlick(hdv, f0);
+        vec3 f = fresnel_schlick_f90(hdv, f0, f90);
+        float f_max = clamp(max(f.r, max(f.g, f.b)), 0.0, 1.0);
 
         vec3 spec = (d * g * f) / max(4.0 * ndv * ndl, 1e-4);
-        vec3 kd = (vec3(1.0) - f) * (1.0 - metallic) * (1.0 - trans);
-        out_rad = (kd * base / PI + spec) * l_radiance * ndl;
+        vec3 kd = vec3(1.0 - f_max) * (1.0 - metallic) * (1.0 - trans);
+        vec3 base_lobe = kd * base / PI + spec;
+
+        if (has_sheen) {
+            float sheen_max = max(sheen_col.r, max(sheen_col.g, sheen_col.b));
+            float e_v = sheen_directional_albedo(ndv, sheen_rough);
+            float e_l = sheen_directional_albedo(ndl, sheen_rough);
+            float sheen_scaling = clamp(1.0 - sheen_max * max(e_v, e_l), 0.0, 1.0);
+            vec3 sheen_spec = sheen_col * distribution_charlie(sheen_rough, ndh) * visibility_sheen(ndl, ndv);
+            base_lobe = base_lobe * sheen_scaling + sheen_spec;
+        }
+        out_rad = base_lobe * l_radiance * ndl;
     }
 
     if (coat > 0.001) {
         vec3 hc = safe_normalize(v + l, n_coat);
         float hdv_c = max(dot(hc, v), 0.0);
-        vec3 fc = fresnel_schlick(hdv_c, vec3(0.04)) * coat;
+        vec3 fc = fresnel_schlick_f90(hdv_c, vec3(0.04), 1.0) * coat;
         out_rad *= (1.0 - fc);
         float ndl_c = max(dot(n_coat, l), 0.0);
         if (ndl_c > 0.0) {
@@ -359,6 +399,10 @@ void main() {
     vec2 uv_cc_rough = slot_uv(6);
     vec2 uv_cc_norm = slot_uv(7);
     vec2 uv_trans = slot_uv(8);
+    vec2 uv_sheen_col = slot_uv(9);
+    vec2 uv_sheen_rough = slot_uv(10);
+    vec2 uv_spec_col = slot_uv(11);
+    vec2 uv_spec = slot_uv(12);
 
     vec4 base_sample = tex_flags.x != 0 ? texture(base_color_map, uv_base) : vec4(1.0);
     float frag_alpha = clamp(base_alpha * base_sample.a, 0.0, 1.0);
@@ -453,6 +497,34 @@ void main() {
             1.0
         );
         float f0_d = clamp(dielectric_f0, 0.0, 1.0);
+        float spec_weight = clamp(
+            specular_factor * (spec_tex_flags.y != 0 ? texture(specular_map, uv_spec).a : 1.0),
+            0.0,
+            1.0
+        );
+        vec3 spec_tint = max(
+            specular_color_factor * (spec_tex_flags.x != 0 ? srgb_to_linear(texture(specular_map, uv_spec_col).rgb) : vec3(1.0)),
+            vec3(0.0)
+        );
+        vec3 f0_dielectric_rgb = (ior_value == 0.0)
+            ? vec3(1.0)
+            : (min(vec3(f0_d) * spec_tint, vec3(1.0)) * spec_weight);
+        float f90_dielectric = (ior_value == 0.0) ? 1.0 : spec_weight;
+        vec3 f0 = mix(f0_dielectric_rgb, base, metallic);
+        float f90 = mix(f90_dielectric, 1.0, metallic);
+
+        vec3 sheen_col = clamp(
+            sheen_color_factor * (sheen_tex_flags.x != 0 ? srgb_to_linear(texture(sheen_map, uv_sheen_col).rgb) : vec3(1.0)),
+            vec3(0.0),
+            vec3(1.0)
+        );
+        float sheen_rough = clamp(
+            sheen_roughness_factor * (sheen_tex_flags.y != 0 ? texture(sheen_map, uv_sheen_rough).a : 1.0),
+            0.07,
+            1.0
+        );
+        bool has_sheen = max(sheen_col.r, max(sheen_col.g, sheen_col.b)) > 1e-5;
+
         float ndv = max(dot(n, v), 1e-4);
         float ndv_coat = max(dot(n_coat, v), 1e-4);
         vec3 r = reflect(-v, n);
@@ -460,29 +532,46 @@ void main() {
 
         vec3 fill_dir = normalize(vec3(-light_dir.x, -light_dir.y, max(0.32, light_dir.z * 0.65)));
 
-        vec3 radiance = evaluate_pbr_light(n, n_coat, v, light_dir, light_color * power * lit, base, roughness, metallic, trans, f0_d, coat_val, coat_rough);
-        radiance += evaluate_pbr_light(n, n_coat, v, fill_dir, fill_color * fill_power, base, roughness, metallic, trans, f0_d, coat_val, coat_rough);
+        vec3 radiance = evaluate_pbr_light(
+            n, n_coat, v, light_dir, light_color * power * lit,
+            base, roughness, metallic, trans, f0, f90, sheen_col, sheen_rough, has_sheen, coat_val, coat_rough
+        );
+        radiance += evaluate_pbr_light(
+            n, n_coat, v, fill_dir, fill_color * fill_power,
+            base, roughness, metallic, trans, f0, f90, sheen_col, sheen_rough, has_sheen, coat_val, coat_rough
+        );
         for (int li = 0; li < MAX_PUNCTUAL_LIGHTS; ++li) {
             if (li >= punctual_light_count) break;
             vec3 pl_dir;
             vec3 pl_rad;
             if (sample_punctual_light(li, world_pos, pl_dir, pl_rad)) {
-                radiance += evaluate_pbr_light(n, n_coat, v, pl_dir, pl_rad, base, roughness, metallic, trans, f0_d, coat_val, coat_rough);
+                radiance += evaluate_pbr_light(
+                    n, n_coat, v, pl_dir, pl_rad,
+                    base, roughness, metallic, trans, f0, f90, sheen_col, sheen_rough, has_sheen, coat_val, coat_rough
+                );
             }
         }
 
-        vec3 f0 = mix(vec3(f0_d), base, metallic);
-        vec3 f_ibl = fresnel_schlick_roughness(ndv, f0, roughness);
-        vec3 kd_ibl = (vec3(1.0) - f_ibl) * (1.0 - metallic) * (1.0 - trans);
-        vec3 kt_ibl = (vec3(1.0) - f_ibl) * (1.0 - metallic) * trans;
+        vec3 f_ibl = fresnel_schlick_roughness_f90(ndv, f0, roughness, f90);
+        float f_ibl_max = clamp(max(f_ibl.r, max(f_ibl.g, f_ibl.b)), 0.0, 1.0);
+        vec3 kd_ibl = vec3(1.0 - f_ibl_max) * (1.0 - metallic) * (1.0 - trans);
+        vec3 kt_ibl = vec3(1.0 - f_ibl_max) * (1.0 - metallic) * trans;
+        float sheen_ibl_weight = has_sheen ? sheen_directional_albedo(ndv, sheen_rough) : 0.0;
+        float sheen_max = max(sheen_col.r, max(sheen_col.g, sheen_col.b));
+        float sheen_ibl_scale = has_sheen ? clamp(1.0 - sheen_max * sheen_ibl_weight, 0.0, 1.0) : 1.0;
+
         vec3 coat_atten = vec3(1.0);
         vec3 ibl;
         if (has_env_map != 0) {
             vec3 irr_env = sample_env_irradiance(n);
             vec3 spec_env = sample_env_lod(r, roughness * env_max_mip);
-            ibl = kd_ibl * base * irr_env + f_ibl * spec_env;
+            ibl = (kd_ibl * base * irr_env + f_ibl * spec_env) * sheen_ibl_scale;
+            if (has_sheen) {
+                vec3 sheen_env = sample_env_lod(r, mix(0.35, 0.9, sheen_rough) * env_max_mip);
+                ibl += sheen_col * sheen_ibl_weight * mix(irr_env, sheen_env, 0.55);
+            }
             if (coat_val > 0.001) {
-                vec3 coat_f = fresnel_schlick_roughness(ndv_coat, vec3(0.04), coat_rough) * coat_val;
+                vec3 coat_f = fresnel_schlick_roughness_f90(ndv_coat, vec3(0.04), coat_rough, 1.0) * coat_val;
                 vec3 coat_env = sample_env_lod(r_coat, coat_rough * env_max_mip);
                 ibl = ibl * (1.0 - coat_f) + coat_f * coat_env;
                 coat_atten = vec3(1.0) - coat_f;
@@ -490,9 +579,13 @@ void main() {
         } else {
             vec3 irr_env = mix(horizon * 0.22, horizon * 0.65 + fill_color * 0.28, 0.5 + 0.5 * n.z);
             vec3 spec_env = sample_studio_ibl(r, roughness, light_dir, light_color, fill_dir, fill_color);
-            ibl = (kd_ibl * base * irr_env + f_ibl * spec_env) * max(ambient, 0.12);
+            ibl = (kd_ibl * base * irr_env + f_ibl * spec_env) * max(ambient, 0.12) * sheen_ibl_scale;
+            if (has_sheen) {
+                vec3 sheen_env = sample_studio_ibl(r, sheen_rough, light_dir, light_color, fill_dir, fill_color);
+                ibl += sheen_col * sheen_ibl_weight * mix(irr_env, sheen_env, 0.55) * max(ambient * 1.25, 0.22);
+            }
             if (coat_val > 0.001) {
-                vec3 coat_f = fresnel_schlick_roughness(ndv_coat, vec3(0.04), coat_rough) * coat_val;
+                vec3 coat_f = fresnel_schlick_roughness_f90(ndv_coat, vec3(0.04), coat_rough, 1.0) * coat_val;
                 vec3 coat_env = sample_studio_ibl(r_coat, coat_rough, light_dir, light_color, fill_dir, fill_color);
                 ibl = ibl * (1.0 - coat_f) + coat_f * coat_env * max(ambient * 1.35, 0.25);
                 coat_atten = vec3(1.0) - coat_f;
@@ -526,7 +619,7 @@ void main() {
             } else {
                 bg_linear = sample_studio_ibl(refr_dir, roughness, light_dir, light_color, fill_dir, fill_color) * max(ambient, 0.12);
             }
-            transmitted_rad = kt_ibl * coat_atten * base * bg_linear;
+            transmitted_rad = kt_ibl * sheen_ibl_scale * coat_atten * base * bg_linear;
         }
 
         radiance += ibl * ao + transmitted_rad + emissive_term;

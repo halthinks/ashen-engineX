@@ -1,5 +1,5 @@
-# Modified in 2026 by halthinks (ashen-engineX 0.2.4) from Ashen Core 0.1.0rc6:
-# added headless Linux EGL/X11/OSMesa context selection, device_index, VEC4 tangent attributes, KHR_materials_ior/transmission opaque-grab refraction, PBR/texture/UVTransform/EnvironmentMap/PunctualLight bindings, and matrix/lifecycle hardening.
+# Modified in 2026 by halthinks (ashen-engineX 0.2.5) from Ashen Core 0.1.0rc6:
+# added headless Linux EGL/X11/OSMesa context selection, device_index, VEC4 tangent attributes, KHR_materials_ior/transmission opaque-grab refraction, KHR_materials_sheen/specular 16-sampler RGBA packing, PBR/texture/UVTransform/EnvironmentMap/PunctualLight bindings, and matrix/lifecycle hardening.
 """Offscreen OpenGL pipeline. All targets belong to one Renderer."""
 from contextlib import ExitStack
 from importlib.resources import files
@@ -10,6 +10,7 @@ import sys
 
 import moderngl as gl
 import numpy as np
+from PIL import Image
 
 from .scene import MAX_PUNCTUAL_LIGHTS, Camera, EnvironmentMap, PunctualLight, Scene, TextureMap, unit, vector, view_matrix
 
@@ -165,6 +166,10 @@ def _geometry_batches(scene):
             mat.clearcoat_roughness_texture,
             mat.clearcoat_normal_texture,
             mat.transmission_texture,
+            mat.sheen_color_texture,
+            mat.sheen_roughness_texture,
+            mat.specular_color_texture,
+            mat.specular_texture,
         )
         eff_uvs = mat.effective_uv_transforms()
         eff_sets = mat.effective_uv_sets()
@@ -189,6 +194,10 @@ def _geometry_batches(scene):
             trans_factor,
             packed_uvs,
             active_uv_sets,
+            tuple(float(c) for c in mat.sheen_color),
+            float(mat.sheen_roughness),
+            float(mat.specular),
+            tuple(float(c) for c in mat.specular_color),
         )
         is_transmissive = trans_factor > 0.0 and float(mat.metallic) < 1.0 and ior_val != 0.0
         if mode_id == 2 or is_transmissive:
@@ -369,6 +378,7 @@ class Renderer:
                 return obj
 
             uploaded_textures: dict[TextureMap, gl.Texture] = {}
+            packed_rgba_textures: dict[tuple[TextureMap | None, TextureMap | None], gl.Texture] = {}
 
             def get_gl_texture(tmap: TextureMap | None) -> gl.Texture:
                 if tmap is None:
@@ -386,6 +396,48 @@ class Renderer:
                 else:
                     gtex.filter = (gl.LINEAR, gl.LINEAR)
                 uploaded_textures[tmap] = gtex
+                return gtex
+
+            def get_packed_rgba_texture(rgb_tm: TextureMap | None, alpha_tm: TextureMap | None) -> gl.Texture:
+                if rgb_tm is None and alpha_tm is None:
+                    return self.white_texture
+                pair_key = (rgb_tm, alpha_tm)
+                cached_pair = packed_rgba_textures.get(pair_key)
+                if cached_pair is not None:
+                    return cached_pair
+                if rgb_tm is alpha_tm and rgb_tm is not None and rgb_tm.channels == 4:
+                    gtex = get_gl_texture(rgb_tm)
+                    packed_rgba_textures[pair_key] = gtex
+                    return gtex
+                w = max(rgb_tm.width if rgb_tm is not None else 1, alpha_tm.width if alpha_tm is not None else 1)
+                h = max(rgb_tm.height if rgb_tm is not None else 1, alpha_tm.height if alpha_tm is not None else 1)
+                if max(w, h) > max_tex:
+                    raise ValueError(f"Packed RGBA TextureMap ({w}x{h}) exceeds GL_MAX_TEXTURE_SIZE ({max_tex})")
+                rgba = np.full((h, w, 4), 255, dtype=np.uint8)
+                if rgb_tm is not None:
+                    rgb_arr = np.frombuffer(rgb_tm.data, dtype=np.uint8).reshape(rgb_tm.height, rgb_tm.width, rgb_tm.channels)[:, :, :3]
+                    if (rgb_tm.width, rgb_tm.height) != (w, h):
+                        rgb_arr = np.asarray(
+                            Image.fromarray(rgb_arr, mode="RGB").resize((w, h), Image.Resampling.BILINEAR),
+                            dtype=np.uint8,
+                        )
+                    rgba[:, :, :3] = rgb_arr
+                if alpha_tm is not None and alpha_tm.channels == 4:
+                    a_arr = np.frombuffer(alpha_tm.data, dtype=np.uint8).reshape(alpha_tm.height, alpha_tm.width, 4)[:, :, 3]
+                    if (alpha_tm.width, alpha_tm.height) != (w, h):
+                        a_arr = np.asarray(
+                            Image.fromarray(a_arr, mode="L").resize((w, h), Image.Resampling.BILINEAR),
+                            dtype=np.uint8,
+                        )
+                    rgba[:, :, 3] = a_arr
+                gtex = own(ctx.texture((w, h), 4, np.ascontiguousarray(rgba).tobytes(), alignment=1))
+                gtex.repeat_x = gtex.repeat_y = True
+                if w > 1 or h > 1:
+                    gtex.build_mipmaps()
+                    gtex.filter = (gl.LINEAR_MIPMAP_LINEAR, gl.LINEAR)
+                else:
+                    gtex.filter = (gl.LINEAR, gl.LINEAR)
+                packed_rgba_textures[pair_key] = gtex
                 return gtex
 
             env_gl_tex = self.white_texture
@@ -444,9 +496,19 @@ class Renderer:
             program = self.surface
 
             def _bind_state(tex_key):
-                slot_texs, norm_scale, cc_norm_scale, occ_strength, mode_id, eff_alpha, eff_cutoff, ior_val, f0_val, trans_factor, packed_uvs, active_uv_sets = tex_key
-                base_tm, mr_tm, norm_tm, em_tm, occ_tm, cc_tm, cc_rough_tm, cc_norm_tm, trans_tm = slot_texs
-                gl_texs = tuple(get_gl_texture(tm) for tm in slot_texs)
+                (
+                    slot_texs, norm_scale, cc_norm_scale, occ_strength,
+                    mode_id, eff_alpha, eff_cutoff, ior_val, f0_val, trans_factor,
+                    packed_uvs, active_uv_sets, sheen_col, sheen_rough, spec_val, spec_col,
+                ) = tex_key
+                (
+                    base_tm, mr_tm, norm_tm, em_tm, occ_tm,
+                    cc_tm, cc_rough_tm, cc_norm_tm, trans_tm,
+                    sheen_col_tm, sheen_rough_tm, spec_col_tm, spec_tm,
+                ) = slot_texs
+                gl_texs = tuple(get_gl_texture(tm) for tm in slot_texs[:9])
+                sheen_gl = get_packed_rgba_texture(sheen_col_tm, sheen_rough_tm)
+                spec_gl = get_packed_rgba_texture(spec_col_tm, spec_tm)
                 flags = (
                     int(base_tm is not None),
                     int(mr_tm is not None),
@@ -458,12 +520,27 @@ class Renderer:
                     int(cc_rough_tm is not None),
                     int(cc_norm_tm is not None),
                 )
+                sheen_flags = (
+                    int(sheen_col_tm is not None),
+                    int(sheen_rough_tm is not None),
+                )
+                spec_flags = (
+                    int(spec_col_tm is not None),
+                    int(spec_tm is not None),
+                )
                 has_occ = int(occ_tm is not None)
                 has_trans_tex = int(trans_tm is not None)
                 uv_mats = [p[:4] for p in packed_uvs]
                 uv_offs = [p[4:] for p in packed_uvs]
                 uv_sets = list(active_uv_sets)
-                return gl_texs, flags, coat_flags, has_occ, has_trans_tex, norm_scale, cc_norm_scale, occ_strength, mode_id, eff_alpha, eff_cutoff, ior_val, f0_val, trans_factor, uv_mats, uv_offs, uv_sets
+                return (
+                    gl_texs, flags, coat_flags, has_occ, has_trans_tex,
+                    norm_scale, cc_norm_scale, occ_strength,
+                    mode_id, eff_alpha, eff_cutoff, ior_val, f0_val, trans_factor,
+                    uv_mats, uv_offs, uv_sets,
+                    sheen_gl, spec_gl, sheen_flags, spec_flags,
+                    sheen_col, sheen_rough, spec_val, spec_col,
+                )
 
             opaque_calls = []
             for vertices, tex_key in opaque_batches:
@@ -491,7 +568,7 @@ class Renderer:
                                 ("base_color_map", 3), ("metallic_roughness_map", 4),
                                 ("normal_map", 5), ("emissive_map", 6), ("occlusion_map", 7),
                                 ("env_map", 8), ("clearcoat_map", 9), ("clearcoat_roughness_map", 10),
-                                ("clearcoat_normal_map", 11), ("transmission_map", 12), ("scene_grab_map", 13),
+                                ("clearcoat_normal_map", 11), ("transmission_map", 12), ("scene_grab_map", 13), ("sheen_map", 14), ("specular_map", 15),
                                 ("has_scene_grab", 0), ("grab_max_mip", 0.0),
                                 ("has_env_map", has_env), ("env_background_on", use_env_sky),
                                 ("env_intensity", env_intensity), ("env_rot_rad", env_rot_rad), ("env_max_mip", env_max_mip),
@@ -541,10 +618,19 @@ class Renderer:
             self.white_texture.use(11)
             self.white_texture.use(12)
             self.fallback_texture.use(13)
+            self.white_texture.use(14)
+            self.white_texture.use(15)
 
             any_transmissive_blend = any(st[13] > 0.0 for _, _, st in prepared_blends)
 
-            def _apply_call_uniforms(gl_texs, flags, coat_flags, has_occ, has_trans_tex, norm_scale, cc_norm_scale, occ_strength, mode_id, eff_alpha, eff_cutoff, ior_val, f0_val, trans_factor, uv_mats, uv_offs, uv_sets):
+            def _apply_call_uniforms(
+                gl_texs, flags, coat_flags, has_occ, has_trans_tex,
+                norm_scale, cc_norm_scale, occ_strength,
+                mode_id, eff_alpha, eff_cutoff, ior_val, f0_val, trans_factor,
+                uv_mats, uv_offs, uv_sets,
+                sheen_gl, spec_gl, sheen_flags, spec_flags,
+                sheen_col, sheen_rough, spec_val, spec_col,
+            ):
                 gl_texs[0].use(3)
                 gl_texs[1].use(4)
                 gl_texs[2].use(5)
@@ -554,10 +640,16 @@ class Renderer:
                 gl_texs[6].use(10)
                 gl_texs[7].use(11)
                 gl_texs[8].use(12)
+                sheen_gl.use(14)
+                spec_gl.use(15)
                 if "tex_flags" in program:
                     program["tex_flags"].value = flags
                 if "coat_tex_flags" in program:
                     program["coat_tex_flags"].value = coat_flags
+                if "sheen_tex_flags" in program:
+                    program["sheen_tex_flags"].value = sheen_flags
+                if "spec_tex_flags" in program:
+                    program["spec_tex_flags"].value = spec_flags
                 if "has_occlusion_map" in program:
                     program["has_occlusion_map"].value = has_occ
                 if "has_transmission_map" in program:
@@ -580,6 +672,14 @@ class Renderer:
                     program["dielectric_f0"].value = f0_val
                 if "transmission_factor" in program:
                     program["transmission_factor"].value = trans_factor
+                if "sheen_color_factor" in program:
+                    program["sheen_color_factor"].value = sheen_col
+                if "sheen_roughness_factor" in program:
+                    program["sheen_roughness_factor"].value = sheen_rough
+                if "specular_factor" in program:
+                    program["specular_factor"].value = spec_val
+                if "specular_color_factor" in program:
+                    program["specular_color_factor"].value = spec_col
                 if "uv_mat" in program:
                     program["uv_mat"].value = uv_mats
                 if "uv_off" in program:

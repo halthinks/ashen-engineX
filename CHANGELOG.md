@@ -2,6 +2,27 @@
 
 All notable changes to **Ashen Engine X** (`halthinks/ashen-engineX`) are documented in this file.
 
+## v0.2.5 (2026-12-25)
+
+Cross-platform headless Linux OpenGL 3.3 Core (`EGL` / `X11` / `OSMesa`) and Windows `WGL` release of **Ashen Engine X** (`ashen-core 0.2.5`), adding full Khronos glTF 2.0 `KHR_materials_sheen` (Charlie microfiber cloth BRDF) and `KHR_materials_specular` (dielectric `F0`/`F90` reflectance scaling, tinting, and anti-reflective coating masks) within OpenGL 3.3 Core's 16-sampler hardware budget.
+
+### Highlights
+- **glTF 2.0 `KHR_materials_sheen` Microfiber Cloth & Velvet Shading (`Material.sheen_*`, `load_glb()`, `surface.frag`)**:
+  - Parses and fail-closed validates `sheenColorFactor` (`[0, 1]^3`), `sheenRoughnessFactor` (`[0, 1]`), sRGB `.rgb` `sheenColorTexture`, and linear `.a` `sheenRoughnessTexture` (each with independent `TEXCOORD_0`/`TEXCOORD_1` and `KHR_texture_transform`), and registers `"KHR_materials_sheen"` in `SUPPORTED_GLTF_EXTENSIONS`.
+  - Evaluates Estevez & Kulla (2017) Charlie microfiber normal distribution, Ashikhmin/Neubelt cloth visibility, and directional-albedo substrate energy scaling across direct lights, `KHR_lights_punctual` directional/point/spot lights, HDR/studio IBL, and `clearcoat` topcoat layering.
+- **glTF 2.0 `KHR_materials_specular` Dielectric `F0`/`F90` Scaling & Color Tinting (`Material.specular*`, `load_glb()`, `surface.frag`)**:
+  - Parses and fail-closed validates `specularFactor` (`[0, 1]`), nonnegative HDR `specularColorFactor` (`>= 0`), linear `.a` `specularTexture`, and sRGB `.rgb` `specularColorTexture` (each with independent `TEXCOORD_0`/`TEXCOORD_1` and `KHR_texture_transform`), and registers `"KHR_materials_specular"` in `SUPPORTED_GLTF_EXTENSIONS`.
+  - Modulates dielectric `F0 = min(((ior - 1)/(ior + 1))^2 * specularColor, 1.0) * specularFactor` and grazing `F90 = specularFactor` with `1.0 - max(F.r, max(F.g, F.b))` energy conservation across diffuse, clearcoat, and `KHR_materials_transmission` anti-reflective glass, packing RGBA sampler pairs on texture units `14` and `15` (`16` total samplers `0..15`).
+- **Verification & Security Hardening**:
+  - **69/69 passing tests** (`60` unit/PBR/loader/red-team tests, `3` ordered-pass tests, `6` manifest integrity tests) verified on hardware NVIDIA Tesla T4 (`EGL`, driver `595.112.07`).
+
+### Verified Integrity Digests (`v0.2.5`)
+
+- `Ashen Core/SOURCE.sha256`: `adab04da30796a2e24e71f9bb23701ec9004329b5deb28276251180084fcacfb` (`97` verified source files)
+- `Ashen-Core-X-0.2.5.zip`: `e79aa00f02610ab13941b2adedab236c3da16c7778ce789da19b475d5e8b3430`
+- `ashen_core-0.2.5-py3-none-any.whl`: `37fee13eaa553f86f33679f5e5067f8d9888a731e86386ae8239c93bf8e300d7`
+- `ashen_core-0.2.5.tar.gz`: `eebb30e77127b17b3aa52fc4f7bd6a51e5e81bed56da6b0d66799883a7458888`
+
 ## v0.2.4 (2026-12-25)
 
 Cross-platform headless Linux OpenGL 3.3 Core (`EGL` / `X11` / `OSMesa`) and Windows `WGL` release of **Ashen Engine X** (`ashen-core 0.2.4`), adding Khronos glTF 2.0 `TANGENT` (`VEC4`) MikkTSpace normal mapping, `KHR_materials_ior`, `KHR_materials_transmission` screen-space & HDR IBL dielectric glass refraction, and the 4K HDR clearcoat + transmission ProRes 422 showcase script (`examples/hdr_clearcoat_4k_prores.py`).

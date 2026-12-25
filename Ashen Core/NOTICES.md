@@ -1,4 +1,4 @@
-# Ashen Core · 0.2.4 (ashen-engineX fork of 0.1.0rc6)
+# Ashen Core · 0.2.5 (ashen-engineX fork of 0.1.0rc6)
 
 Copyright 2026 Nick
 
@@ -6,16 +6,16 @@ Ashen Engine was created and directed by Nick, with AI-assisted development.
 
 ## Apache License, Version 2.0
 
-The Apache License, Version 2.0 applies to Nick’s eligible original contributions to the engine, ordered passes, shaders, launcher, scripts, tests, build and source configuration, the four examples (Meridian House, Colonnade, Courtyard and Mobile), editable scene and shot templates, and original guide and notice prose in both locations. See the [complete licence](LICENSE.txt), [official text](https://www.apache.org/licenses/LICENSE-2.0.txt) and the NOTICE file. Supplied as is, without warranties or conditions except as the licence or law requires. No trade mark grant beyond the licence. This edition revises setup, viewing, guidance, notices and verification references. Viewing copies use the existing, separately installed Pillow dependency. No codec binary is included. In upstream 0.1.0rc6 the rendering logic was unchanged; fork modifications in ashen-engineX 0.2.4 are itemized below.
+The Apache License, Version 2.0 applies to Nick’s eligible original contributions to the engine, ordered passes, shaders, launcher, scripts, tests, build and source configuration, the four examples (Meridian House, Colonnade, Courtyard and Mobile), editable scene and shot templates, and original guide and notice prose in both locations. See the [complete licence](LICENSE.txt), [official text](https://www.apache.org/licenses/LICENSE-2.0.txt) and the NOTICE file. Supplied as is, without warranties or conditions except as the licence or law requires. No trade mark grant beyond the licence. This edition revises setup, viewing, guidance, notices and verification references. Viewing copies use the existing, separately installed Pillow dependency. No codec binary is included. In upstream 0.1.0rc6 the rendering logic was unchanged; fork modifications in ashen-engineX 0.2.5 are itemized below.
 
-## Fork modifications (ashen-engineX · 0.2.4)
+## Fork modifications (ashen-engineX · 0.2.5)
 
 Modified in 2026 by `halthinks` ([halthinks/ashen-engineX](https://github.com/halthinks/ashen-engineX)) from Ashen Core `0.1.0rc6` under the Apache License, Version 2.0:
 
 - Headless Linux OpenGL 3.3 context auto-selection (`egl`, `x11`, `osmesa`) and GPU `device_index` routing in `renderer.py` and `cli.py`, plus Python 3.10+ portability across `pyproject.toml`, `first_shot.py`, `safe_setup.py`, and `watch.py`.
 - BT.709 / FFmpeg 8 H.264, HEVC (`hvc1`), and 10-bit ProRes 422 video encoding and zero-PNG direct pipe streaming (`render_video`, `encode_mp4`, `ashen stream`, `ashen encode`, `ashen sequence --mp4 --no-pngs`) in `output.py` and `cli.py`.
 - Optional Cook-Torrance GGX physically based shading (`Scene(pbr=True)`), clearcoat, emissive, ambient-occlusion, and `OPAQUE`/`MASK`/`BLEND` alpha material channels, HDR equirectangular (`.hdr` / `.exr`) and procedural studio softbox IBL, opposing fill light, and ACES filmic tone mapping in `scene.py`, `renderer.py`, `shaders/sky.frag`, `shaders/depth.frag`, `shaders/surface.vert`, and `shaders/surface.frag`.
-- Native Wavefront OBJ, binary/ASCII STL, binary glTF 2.0 (`.glb` with `TEXCOORD_0`/`TEXCOORD_1` UVs, embedded PBR/cotangent-normal/occlusion/clearcoat textures, `KHR_texture_transform`, `KHR_materials_clearcoat`, `KHR_materials_emissive_strength`, `TANGENT` `VEC4` MikkTSpace normal mapping, `KHR_materials_ior`, `KHR_materials_transmission`, and `KHR_lights_punctual`), and Radiance RGBE (`.hdr`) / OpenEXR v2 (`.exr`) environment loaders in `loaders.py` (`load_obj`, `load_stl`, `load_glb`, `load_hdr`, `load_exr`, `load_environment`, `TextureMap`, `EnvironmentMap`, `UVTransform`, `PunctualLight`, `GlbAsset`, `Scene.add_light`, and `Scene.add_asset`), plus PEP 639 SPDX packaging metadata.
+- Native Wavefront OBJ, binary/ASCII STL, binary glTF 2.0 (`.glb` with `TEXCOORD_0`/`TEXCOORD_1` UVs, embedded PBR/cotangent-normal/occlusion/clearcoat textures, `KHR_texture_transform`, `KHR_materials_clearcoat`, `KHR_materials_emissive_strength`, `TANGENT` `VEC4` MikkTSpace normal mapping, `KHR_materials_ior`, `KHR_materials_transmission`, `KHR_materials_sheen`, `KHR_materials_specular`, and `KHR_lights_punctual`), and Radiance RGBE (`.hdr`) / OpenEXR v2 (`.exr`) environment loaders in `loaders.py` (`load_obj`, `load_stl`, `load_glb`, `load_hdr`, `load_exr`, `load_environment`, `TextureMap`, `EnvironmentMap`, `UVTransform`, `PunctualLight`, `GlbAsset`, `Scene.add_light`, and `Scene.add_asset`), plus PEP 639 SPDX packaging metadata.
 
 All fifteen CC BY 4.0 teaching illustrations by Nick (`pictures/*.jpg` and `src/ashen_core/docs/pictures/*.jpg`) remain unmodified.
 
@@ -42,4 +42,4 @@ Use windows-build.lock and windows-runtime.lock. Version lists, lock values, che
 
 These wheels are installed separately. Retain their original licences, copyright, component and attribution notices including vendored libraries, codecs and compiler runtimes. See each wheel’s .dist-info and bundled notices. Review the full upstream conditions before redistributing dependencies. Python and its components retain their own terms. No interpreter, third-party wheel, encoder or driver is supplied.
 
-[What can I do?](WHAT_CAN_I_DO.md) · Upstream 0.1.0rc6 questions or reports: support@ashenengine.com · Fork (`ashen-engineX` 0.2.4) issues: https://github.com/halthinks/ashen-engineX/issues. Omit personal details, credentials and private logs.
+[What can I do?](WHAT_CAN_I_DO.md) · Upstream 0.1.0rc6 questions or reports: support@ashenengine.com · Fork (`ashen-engineX` 0.2.5) issues: https://github.com/halthinks/ashen-engineX/issues. Omit personal details, credentials and private logs.

@@ -1,5 +1,5 @@
-# Modified in 2026 by halthinks (ashen-engineX 0.2.4) from Ashen Core 0.1.0rc6:
-# added TextureMap, EnvironmentMap, UVTransform, PunctualLight, Mesh.uvs/uvs1/tangents + compute_tangents(), PBR/clearcoat/IOR/transmission/alpha/UV Material fields, Camera roll, and Scene HDR IBL & KHR_lights_punctual controls.
+# Modified in 2026 by halthinks (ashen-engineX 0.2.5) from Ashen Core 0.1.0rc6:
+# added TextureMap, EnvironmentMap, UVTransform, PunctualLight, Mesh.uvs/uvs1/tangents + compute_tangents(), PBR/clearcoat/IOR/transmission/sheen/specular/alpha/UV Material fields, Camera roll, and Scene HDR IBL & KHR_lights_punctual controls.
 """Scene data and coordinate conventions for Ashen Core."""
 from dataclasses import dataclass, field
 import math
@@ -39,6 +39,26 @@ def _hex_to_linear_rgb(value):
     hex_str = value.removeprefix("#")
     rgb = np.array([int(hex_str[i:i + 2], 16) / 255.0 for i in (0, 2, 4)])
     return np.where(rgb <= 0.04045, rgb / 12.92, ((rgb + 0.055) / 1.055) ** 2.4)
+
+
+def _validate_rgb_factor(value, label: str, *, clamp_upper: bool) -> tuple[float, float, float]:
+    if isinstance(value, str):
+        _validate_hex_rgb(value, label)
+        arr = _hex_to_linear_rgb(value)
+        return (float(arr[0]), float(arr[1]), float(arr[2]))
+    if isinstance(value, (bytes, bytearray)) or not hasattr(value, "__len__") or len(value) != 3:
+        raise ValueError(f"{label} requires three finite numbers or a #rrggbb hex triplet")
+    out = []
+    for item in value:
+        if isinstance(item, bool) or not isinstance(item, (int, float, np.floating, np.integer)):
+            raise ValueError(f"{label} components must be finite numbers")
+        fval = float(item)
+        if not math.isfinite(fval) or fval < 0.0:
+            raise ValueError(f"{label} components must be finite and nonnegative")
+        if clamp_upper and fval > 1.0:
+            raise ValueError(f"{label} components must lie between 0 and 1")
+        out.append(fval)
+    return (out[0], out[1], out[2])
 
 
 def _validate_vec2(value, label: str) -> tuple[float, float]:
@@ -362,6 +382,22 @@ class Material:
     transmission_texture: TextureMap | None = None
     transmission_uv_transform: UVTransform | None = None
     transmission_uv_set: int = 0
+    sheen_color: tuple[float, float, float] | str = (0.0, 0.0, 0.0)
+    sheen_roughness: float = 0.0
+    sheen_color_texture: TextureMap | None = None
+    sheen_roughness_texture: TextureMap | None = None
+    sheen_color_uv_transform: UVTransform | None = None
+    sheen_roughness_uv_transform: UVTransform | None = None
+    sheen_color_uv_set: int = 0
+    sheen_roughness_uv_set: int = 0
+    specular: float = 1.0
+    specular_color: tuple[float, float, float] | str = (1.0, 1.0, 1.0)
+    specular_texture: TextureMap | None = None
+    specular_color_texture: TextureMap | None = None
+    specular_uv_transform: UVTransform | None = None
+    specular_color_uv_transform: UVTransform | None = None
+    specular_uv_set: int = 0
+    specular_color_uv_set: int = 0
 
     def __post_init__(self):
         _validate_hex_rgb(self.color, "color")
@@ -377,6 +413,8 @@ class Material:
             (self.alpha, "alpha"),
             (self.alpha_cutoff, "alpha_cutoff"),
             (self.transmission, "transmission"),
+            (self.sheen_roughness, "sheen_roughness"),
+            (self.specular, "specular"),
         ):
             if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val) or not (0.0 <= float(val) <= 1.0):
                 raise ValueError(f"{label} must lie between 0 and 1")
@@ -386,6 +424,8 @@ class Material:
         if f_ior != 0.0 and f_ior < 1.0:
             raise ValueError(f"ior must be >= 1.0 (or 0.0 for infinite-IOR compatibility mode), got {self.ior!r}")
         object.__setattr__(self, "ior", f_ior)
+        object.__setattr__(self, "sheen_color", _validate_rgb_factor(self.sheen_color, "sheen_color", clamp_upper=True))
+        object.__setattr__(self, "specular_color", _validate_rgb_factor(self.specular_color, "specular_color", clamp_upper=False))
         if isinstance(self.emissive_strength, bool) or not isinstance(self.emissive_strength, (int, float)) or not math.isfinite(self.emissive_strength) or self.emissive_strength < 0:
             raise ValueError("emissive_strength must be finite and nonnegative")
         for scale_val, scale_label in (
@@ -407,6 +447,10 @@ class Material:
             "clearcoat_roughness_texture",
             "clearcoat_normal_texture",
             "transmission_texture",
+            "sheen_color_texture",
+            "sheen_roughness_texture",
+            "specular_texture",
+            "specular_color_texture",
         ):
             object.__setattr__(self, attr, _coerce_texture(getattr(self, attr), attr))
         if not isinstance(self.uv_transform, UVTransform):
@@ -421,6 +465,10 @@ class Material:
             "clearcoat_roughness_uv_transform",
             "clearcoat_normal_uv_transform",
             "transmission_uv_transform",
+            "sheen_color_uv_transform",
+            "sheen_roughness_uv_transform",
+            "specular_uv_transform",
+            "specular_color_uv_transform",
         ):
             uv_val = getattr(self, uv_attr)
             if uv_val is not None and not isinstance(uv_val, UVTransform):
@@ -435,6 +483,10 @@ class Material:
             "clearcoat_roughness_uv_set",
             "clearcoat_normal_uv_set",
             "transmission_uv_set",
+            "sheen_color_uv_set",
+            "sheen_roughness_uv_set",
+            "specular_uv_set",
+            "specular_color_uv_set",
         ):
             object.__setattr__(self, set_attr, _validate_uv_set(getattr(self, set_attr), set_attr))
 
@@ -445,7 +497,7 @@ class Material:
         r = (self.ior - 1.0) / (self.ior + 1.0)
         return float(r * r)
 
-    def effective_uv_transforms(self) -> tuple[UVTransform, UVTransform, UVTransform, UVTransform, UVTransform, UVTransform, UVTransform, UVTransform, UVTransform]:
+    def effective_uv_transforms(self) -> tuple[UVTransform, ...]:
         default_uv = self.uv_transform
         return (
             self.base_uv_transform if self.base_uv_transform is not None else default_uv,
@@ -457,9 +509,13 @@ class Material:
             self.clearcoat_roughness_uv_transform if self.clearcoat_roughness_uv_transform is not None else default_uv,
             self.clearcoat_normal_uv_transform if self.clearcoat_normal_uv_transform is not None else default_uv,
             self.transmission_uv_transform if self.transmission_uv_transform is not None else default_uv,
+            self.sheen_color_uv_transform if self.sheen_color_uv_transform is not None else default_uv,
+            self.sheen_roughness_uv_transform if self.sheen_roughness_uv_transform is not None else default_uv,
+            self.specular_color_uv_transform if self.specular_color_uv_transform is not None else default_uv,
+            self.specular_uv_transform if self.specular_uv_transform is not None else default_uv,
         )
 
-    def effective_uv_sets(self) -> tuple[int, int, int, int, int, int, int, int, int]:
+    def effective_uv_sets(self) -> tuple[int, ...]:
         return (
             self.base_uv_set,
             self.metallic_roughness_uv_set,
@@ -470,6 +526,10 @@ class Material:
             self.clearcoat_roughness_uv_set,
             self.clearcoat_normal_uv_set,
             self.transmission_uv_set,
+            self.sheen_color_uv_set,
+            self.sheen_roughness_uv_set,
+            self.specular_color_uv_set,
+            self.specular_uv_set,
         )
 
     def linear_rgb(self):
