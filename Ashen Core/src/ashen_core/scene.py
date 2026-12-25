@@ -1,5 +1,5 @@
-# Modified in 2026 by halthinks (ashen-engineX 0.2.2) from Ashen Core 0.1.0rc6:
-# added TextureMap, EnvironmentMap, UVTransform, Mesh.uvs/uvs1, PBR/clearcoat/alpha/UV Material fields, Camera roll, and Scene HDR IBL controls.
+# Modified in 2026 by halthinks (ashen-engineX 0.2.3) from Ashen Core 0.1.0rc6:
+# added TextureMap, EnvironmentMap, UVTransform, PunctualLight, Mesh.uvs/uvs1, PBR/clearcoat/alpha/UV Material fields, Camera roll, and Scene HDR IBL & KHR_lights_punctual controls.
 """Scene data and coordinate conventions for Ashen Core."""
 from dataclasses import dataclass, field
 import math
@@ -8,7 +8,9 @@ import numpy as np
 
 MAX_TEXTURE_DIMENSION = 4096
 MAX_ENV_RADIANCE = 65000.0
+MAX_PUNCTUAL_LIGHTS = 32
 _VALID_ALPHA_MODES = frozenset({"OPAQUE", "MASK", "BLEND"})
+_VALID_LIGHT_TYPES = frozenset({"directional", "point", "spot"})
 
 
 def vector(value, name):
@@ -440,6 +442,197 @@ class Sun:
             raise ValueError("sun intensity and linear color must be nonnegative")
 
 
+
+
+def _validate_strict_vec3(value, name: str) -> np.ndarray:
+    if isinstance(value, (str, bytes)) or not hasattr(value, "__len__") or len(value) != 3:
+        raise ValueError(f"{name} requires three finite numbers")
+    out = []
+    for item in value:
+        if isinstance(item, bool) or not isinstance(item, (int, float, np.floating, np.integer)):
+            raise ValueError(f"{name} requires three finite numbers")
+        fval = float(item)
+        if not math.isfinite(fval):
+            raise ValueError(f"{name} requires three finite numbers")
+        out.append(fval)
+    return np.array(out, dtype=float)
+
+
+def _rotation_and_scale_matrices(rotation, scale) -> tuple[np.ndarray, np.ndarray]:
+    angles = np.radians(_validate_strict_vec3(rotation, "rotation"))
+    sx, sy, sz = np.sin(angles)
+    cx, cy, cz = np.cos(angles)
+    rx = np.array([[1.0, 0.0, 0.0], [0.0, cx, -sx], [0.0, sx, cx]])
+    ry = np.array([[cy, 0.0, sy], [0.0, 1.0, 0.0], [-sy, 0.0, cy]])
+    rz = np.array([[cz, -sz, 0.0], [sz, cz, 0.0], [0.0, 0.0, 1.0]])
+    if isinstance(scale, bool):
+        raise ValueError("scale must be finite and positive")
+    if np.isscalar(scale):
+        if not isinstance(scale, (int, float, np.floating, np.integer)) or not math.isfinite(float(scale)) or float(scale) <= 0.0:
+            raise ValueError("scale must be finite and positive")
+        sizes = np.full(3, float(scale), dtype=float)
+    else:
+        sizes = _validate_strict_vec3(scale, "scale")
+        if np.any(sizes <= 0.0):
+            raise ValueError("scale must be finite and positive")
+    return rz @ ry @ rx, sizes
+
+
+@dataclass(frozen=True)
+class PunctualLight:
+    """glTF 2.0 KHR_lights_punctual directional, point, or spot light.
+
+    Note: `direction` is the light propagation (emission) unit vector from the
+    light source toward illuminated surfaces (matching glTF 2.0 KHR_lights_punctual).
+    """
+    type: str = "point"
+    position: tuple[float, float, float] = (0.0, 0.0, 2.0)
+    direction: tuple[float, float, float] = (0.0, 0.0, -1.0)
+    color: tuple[float, float, float] | str = (1.0, 1.0, 1.0)
+    intensity: float = 1.0
+    range: float | None = None
+    inner_cone_angle: float = 0.0
+    outer_cone_angle: float = math.pi / 4.0
+    name: str = ""
+
+    def __post_init__(self):
+        if not isinstance(self.type, str) or self.type.strip().lower() not in _VALID_LIGHT_TYPES:
+            raise ValueError(f"PunctualLight.type must be one of {sorted(_VALID_LIGHT_TYPES)}")
+        ltype = self.type.strip().lower()
+        pos = _validate_strict_vec3(self.position, "PunctualLight.position")
+        raw_dir = _validate_strict_vec3(self.direction, "PunctualLight.direction")
+        dir_len = float(np.linalg.norm(raw_dir))
+        if not math.isfinite(dir_len) or dir_len < 1e-9:
+            raise ValueError("PunctualLight.direction must have nonzero length")
+        unit_dir = raw_dir / dir_len
+
+        if isinstance(self.color, str):
+            _validate_hex_rgb(self.color, "PunctualLight.color")
+            lin_col = _hex_to_linear_rgb(self.color)
+        else:
+            lin_col = _validate_strict_vec3(self.color, "PunctualLight.color")
+            if (lin_col < 0.0).any():
+                raise ValueError("PunctualLight.color components must be nonnegative")
+
+        if isinstance(self.intensity, bool) or not isinstance(self.intensity, (int, float, np.floating, np.integer)):
+            raise ValueError("PunctualLight.intensity must be finite and nonnegative")
+        inten = float(self.intensity)
+        if not math.isfinite(inten) or inten < 0.0:
+            raise ValueError("PunctualLight.intensity must be finite and nonnegative")
+
+        rng = None
+        if self.range is not None:
+            if isinstance(self.range, bool) or not isinstance(self.range, (int, float, np.floating, np.integer)):
+                raise ValueError("PunctualLight.range must be None or a positive finite number")
+            rng = float(self.range)
+            if not math.isfinite(rng) or rng <= 0.0:
+                raise ValueError("PunctualLight.range must be None or a positive finite number")
+
+        for ang_val, ang_label in ((self.inner_cone_angle, "inner_cone_angle"), (self.outer_cone_angle, "outer_cone_angle")):
+            if isinstance(ang_val, bool) or not isinstance(ang_val, (int, float, np.floating, np.integer)) or not math.isfinite(float(ang_val)):
+                raise ValueError(f"PunctualLight.{ang_label} must be a finite angle in radians")
+        inner = float(self.inner_cone_angle)
+        outer = float(self.outer_cone_angle)
+        half_pi = math.pi / 2.0
+        if inner < 0.0 or outer > half_pi + 1e-7 or inner >= outer:
+            raise ValueError("PunctualLight cone angles must satisfy 0 <= inner_cone_angle < outer_cone_angle <= pi/2")
+        outer = min(outer, half_pi)
+
+        if not isinstance(self.name, str):
+            raise ValueError("PunctualLight.name must be a string")
+
+        object.__setattr__(self, "type", ltype)
+        object.__setattr__(self, "position", (float(pos[0]), float(pos[1]), float(pos[2])))
+        object.__setattr__(self, "direction", (float(unit_dir[0]), float(unit_dir[1]), float(unit_dir[2])))
+        object.__setattr__(self, "color", (float(lin_col[0]), float(lin_col[1]), float(lin_col[2])))
+        object.__setattr__(self, "intensity", inten)
+        object.__setattr__(self, "range", rng)
+        object.__setattr__(self, "inner_cone_angle", inner)
+        object.__setattr__(self, "outer_cone_angle", outer)
+
+    @classmethod
+    def directional(
+        cls,
+        direction=(0.0, 0.0, -1.0),
+        *,
+        color=(1.0, 1.0, 1.0),
+        intensity: float = 1.0,
+        name: str = "",
+    ) -> "PunctualLight":
+        return cls(type="directional", direction=direction, color=color, intensity=intensity, name=name)
+
+    @classmethod
+    def point(
+        cls,
+        position=(0.0, 0.0, 2.0),
+        *,
+        color=(1.0, 1.0, 1.0),
+        intensity: float = 1.0,
+        range: float | None = None,
+        name: str = "",
+    ) -> "PunctualLight":
+        return cls(type="point", position=position, color=color, intensity=intensity, range=range, name=name)
+
+    @classmethod
+    def spot(
+        cls,
+        position=(0.0, 0.0, 2.0),
+        direction=(0.0, 0.0, -1.0),
+        *,
+        color=(1.0, 1.0, 1.0),
+        intensity: float = 1.0,
+        range: float | None = None,
+        inner_cone_angle: float = 0.0,
+        outer_cone_angle: float = math.pi / 4.0,
+        name: str = "",
+    ) -> "PunctualLight":
+        return cls(
+            type="spot",
+            position=position,
+            direction=direction,
+            color=color,
+            intensity=intensity,
+            range=range,
+            inner_cone_angle=inner_cone_angle,
+            outer_cone_angle=outer_cone_angle,
+            name=name,
+        )
+
+    def spot_scale_offset(self) -> tuple[float, float]:
+        if self.type != "spot":
+            return (0.0, 0.0)
+        cos_inner = math.cos(self.inner_cone_angle)
+        cos_outer = math.cos(self.outer_cone_angle)
+        angle_scale = 1.0 / max(1e-4, cos_inner - cos_outer)
+        angle_offset = -cos_outer * angle_scale
+        return (angle_scale, angle_offset)
+
+    def transformed(self, position=(0, 0, 0), rotation=(0, 0, 0), scale=(1, 1, 1)) -> "PunctualLight":
+        rot, sizes = _rotation_and_scale_matrices(rotation, scale)
+        offset = _validate_strict_vec3(position, "position")
+        linear = rot @ np.diag(sizes)
+        new_pos = linear @ np.asarray(self.position, dtype=float) + offset
+        raw_dir = linear @ np.asarray(self.direction, dtype=float)
+        dir_norm = float(np.linalg.norm(raw_dir))
+        if not math.isfinite(dir_norm) or dir_norm < 1e-12:
+            raise ValueError("transformed PunctualLight direction is degenerate")
+        new_dir = raw_dir / dir_norm
+        new_range = None
+        if self.range is not None:
+            new_range = float(self.range) * float(np.mean(sizes))
+        return PunctualLight(
+            type=self.type,
+            position=tuple(float(c) for c in new_pos),
+            direction=tuple(float(c) for c in new_dir),
+            color=self.color,
+            intensity=self.intensity,
+            range=new_range,
+            inner_cone_angle=self.inner_cone_angle,
+            outer_cone_angle=self.outer_cone_angle,
+            name=self.name,
+        )
+
+
 @dataclass
 class Instance:
     mesh: Mesh
@@ -466,7 +659,27 @@ class Scene:
     env_intensity: float = 1.0
     env_rotation: float = 0.0
     env_background: bool = True
+    lights: list[PunctualLight] = field(default_factory=list)
     objects: list = field(default_factory=list, init=False)
+
+    def __post_init__(self):
+        if isinstance(self.lights, (str, bytes)) or not hasattr(self.lights, "__iter__"):
+            raise TypeError("Scene.lights must be a sequence of PunctualLight instances")
+        parsed_lights = list(self.lights)
+        if len(parsed_lights) > MAX_PUNCTUAL_LIGHTS:
+            raise ValueError(f"Scene supports at most {MAX_PUNCTUAL_LIGHTS} punctual lights (got {len(parsed_lights)})")
+        for item in parsed_lights:
+            if not isinstance(item, PunctualLight):
+                raise TypeError("Scene.lights items must be PunctualLight instances")
+        self.lights = parsed_lights
+
+    def add_light(self, light: PunctualLight) -> PunctualLight:
+        if not isinstance(light, PunctualLight):
+            raise TypeError("add_light requires a PunctualLight")
+        if len(self.lights) >= MAX_PUNCTUAL_LIGHTS:
+            raise ValueError(f"Scene supports at most {MAX_PUNCTUAL_LIGHTS} punctual lights")
+        self.lights.append(light)
+        return light
 
     def add(self, mesh, material, position=(0,0,0), rotation=(0,0,0), scale=(1,1,1), casts_shadow=True):
         if not isinstance(mesh, Mesh) or not isinstance(material, Material):
@@ -484,9 +697,25 @@ class Scene:
         self.objects.append(instance)
         return instance
 
-    def add_asset(self, parts, position=(0,0,0), rotation=(0,0,0), scale=(1,1,1), casts_shadow=True):
-        """Add a list of (Mesh, Material) pairs returned by load_glb."""
+    def add_asset(self, parts, position=(0,0,0), rotation=(0,0,0), scale=(1,1,1), casts_shadow=True, *, include_lights=True):
+        """Add a list of (Mesh, Material) pairs (and any attached KHR_lights_punctual lights) returned by load_glb."""
+        if not isinstance(include_lights, bool):
+            raise ValueError("include_lights must be a bool")
+        asset_lights = list(getattr(parts, "lights", ())) if include_lights else []
+        for l_item in asset_lights:
+            if not isinstance(l_item, PunctualLight):
+                raise TypeError("parts.lights items must be PunctualLight instances")
+        if len(self.lights) + len(asset_lights) > MAX_PUNCTUAL_LIGHTS:
+            raise ValueError(
+                f"Adding {len(asset_lights)} punctual lights exceeds Scene limit {MAX_PUNCTUAL_LIGHTS} (current: {len(self.lights)})"
+            )
+        transformed_lights = [
+            l_item.transformed(position=position, rotation=rotation, scale=scale)
+            for l_item in asset_lights
+        ]
         added = []
         for mesh, mat in parts:
             added.append(self.add(mesh, mat, position=position, rotation=rotation, scale=scale, casts_shadow=casts_shadow))
+        for tl in transformed_lights:
+            self.add_light(tl)
         return added

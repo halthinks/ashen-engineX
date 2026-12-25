@@ -1,5 +1,5 @@
 #version 330
-// Modified in 2026 by halthinks (ashen-engineX 0.2.2) from Ashen Core 0.1.0rc6: added Cook-Torrance GGX PBR, dual-normal clearcoat + KHR_materials_clearcoat/emissive_strength, TEXCOORD_0/1 AO/PBR/KHR_texture_transform textures, HDR equirectangular IBL, and ACES filmic tone mapping.
+// Modified in 2026 by halthinks (ashen-engineX 0.2.3) from Ashen Core 0.1.0rc6: added Cook-Torrance GGX PBR, dual-normal clearcoat + KHR_materials_clearcoat/emissive_strength, KHR_lights_punctual directional/point/spot lights, TEXCOORD_0/1 AO/PBR/KHR_texture_transform textures, HDR equirectangular IBL, and ACES filmic tone mapping.
 in vec3 world_pos;
 in vec3 world_normal;
 in vec2 tex_uv;
@@ -50,6 +50,12 @@ uniform bool pbr_enabled;
 uniform float exposure;
 uniform vec3 fill_color;
 uniform float fill_power;
+const int MAX_PUNCTUAL_LIGHTS = 32;
+uniform int punctual_light_count;
+uniform vec4 punctual_pos_type[MAX_PUNCTUAL_LIGHTS];
+uniform vec4 punctual_dir_range[MAX_PUNCTUAL_LIGHTS];
+uniform vec4 punctual_color_scale[MAX_PUNCTUAL_LIGHTS];
+uniform vec4 punctual_spot_offset[MAX_PUNCTUAL_LIGHTS];
 out vec4 out_color;
 
 const float PI = 3.14159265359;
@@ -253,6 +259,53 @@ vec3 aces_filmic(vec3 x) {
     return clamp((x * (a * x + b)) / (x * (c * x + d) + e), 0.0, 1.0);
 }
 
+bool sample_punctual_light(int idx, vec3 p, out vec3 l_dir, out vec3 l_radiance) {
+    vec4 pos_type = punctual_pos_type[idx];
+    vec4 dir_range = punctual_dir_range[idx];
+    vec4 col_scale = punctual_color_scale[idx];
+    vec3 base_rad = max(col_scale.xyz, vec3(0.0));
+    if (dot(base_rad, base_rad) <= 0.0) {
+        l_dir = vec3(0.0, 0.0, 1.0);
+        l_radiance = vec3(0.0);
+        return false;
+    }
+    int ltype = int(pos_type.w + 0.5);
+    if (ltype == 0) {
+        l_dir = safe_normalize(-dir_range.xyz, vec3(0.0, 0.0, 1.0));
+        l_radiance = base_rad;
+        return true;
+    }
+    vec3 to_light = pos_type.xyz - p;
+    float dist2 = dot(to_light, to_light);
+    float dist = sqrt(dist2);
+    float lrange = dir_range.w;
+    if (lrange > 0.0 && dist >= lrange) {
+        l_dir = vec3(0.0, 0.0, 1.0);
+        l_radiance = vec3(0.0);
+        return false;
+    }
+    l_dir = dist > 1e-6 ? (to_light / dist) : vec3(0.0, 0.0, 1.0);
+    float atten = 1.0 / max(dist2, 1e-4);
+    if (lrange > 0.0) {
+        float ratio = dist / lrange;
+        float ratio2 = ratio * ratio;
+        float win = max(1.0 - ratio2 * ratio2, 0.0);
+        atten *= win * win;
+    }
+    if (ltype == 2) {
+        vec3 emit_dir = safe_normalize(dir_range.xyz, vec3(0.0, 0.0, -1.0));
+        float cd = dot(emit_dir, -l_dir);
+        float ang = clamp(cd * col_scale.w + punctual_spot_offset[idx].x, 0.0, 1.0);
+        atten *= ang * ang;
+    }
+    if (atten <= 0.0) {
+        l_radiance = vec3(0.0);
+        return false;
+    }
+    l_radiance = base_rad * atten;
+    return true;
+}
+
 void main() {
     float lit = visibility();
     vec2 uv_base = slot_uv(0);
@@ -318,6 +371,20 @@ void main() {
         float rim = pow(clamp(1.0 - max(dot(n, v), 0.0), 0.0, 1.0), 3.0);
         float amb_weight = has_env_map != 0 ? 1.0 : ambient;
         vec3 radiance = (amb_weight * ao) * sky * base + lit * power * light_color * (base * nl + spec * nl * 2.8);
+        for (int li = 0; li < MAX_PUNCTUAL_LIGHTS; ++li) {
+            if (li >= punctual_light_count) break;
+            vec3 pl_dir;
+            vec3 pl_rad;
+            if (sample_punctual_light(li, world_pos, pl_dir, pl_rad)) {
+                float nl_p = max(dot(n, pl_dir), 0.0);
+                if (nl_p > 0.0) {
+                    vec3 half_p = safe_normalize(pl_dir + v, n);
+                    float shine_p = pow(max(dot(n, half_p), 0.0), mix(170.0, 5.0, mat_props.x * mat_props.x));
+                    vec3 spec_p = mix(vec3(.055), base, mat_props.y) * (1.0 - .72 * mat_props.x) * shine_p;
+                    radiance += pl_rad * (base * nl_p + spec_p * nl_p * 2.8);
+                }
+            }
+        }
         radiance += mat_props.y * (.08 + .28 * rim) * ao * sky * base;
         radiance += emissive_term;
         rgb = pow(1.0 - exp(-max(radiance, vec3(0.0))), vec3(1.0 / 2.2));
@@ -348,6 +415,14 @@ void main() {
 
         vec3 radiance = evaluate_pbr_light(n, n_coat, v, light_dir, light_color * power * lit, base, roughness, metallic, coat_val, coat_rough);
         radiance += evaluate_pbr_light(n, n_coat, v, fill_dir, fill_color * fill_power, base, roughness, metallic, coat_val, coat_rough);
+        for (int li = 0; li < MAX_PUNCTUAL_LIGHTS; ++li) {
+            if (li >= punctual_light_count) break;
+            vec3 pl_dir;
+            vec3 pl_rad;
+            if (sample_punctual_light(li, world_pos, pl_dir, pl_rad)) {
+                radiance += evaluate_pbr_light(n, n_coat, v, pl_dir, pl_rad, base, roughness, metallic, coat_val, coat_rough);
+            }
+        }
 
         vec3 f0 = mix(vec3(0.04), base, metallic);
         vec3 f_ibl = fresnel_schlick_roughness(ndv, f0, roughness);

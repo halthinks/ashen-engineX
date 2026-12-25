@@ -14,7 +14,7 @@ import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parent
-EXPECTED = "5b172e02b08c0888a9767db78249e5ce0a0c8b282c6559086f2793f5224d5aab"
+EXPECTED = "2898c00650c0d894e79b0a391d532de4c7f3de254cd4d73018c3a1fe9fe4a298"
 
 
 _ALLOWED_EGG_INFO_FILES = frozenset({

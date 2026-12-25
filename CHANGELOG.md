@@ -2,6 +2,24 @@
 
 All notable changes to **Ashen Engine X** (`halthinks/ashen-engineX`) are documented in this file.
 
+## v0.2.3 (2026-12-25)
+
+Cross-platform headless Linux OpenGL 3.3 Core (`EGL` / `X11` / `OSMesa`) and Windows `WGL` release of **Ashen Engine X** (`ashen-core 0.2.3`), adding full Khronos glTF 2.0 `KHR_lights_punctual` directional, point, and spot lighting across `Scene`, `load_glb()`, and `surface.frag`.
+
+### Highlights
+- **glTF 2.0 `KHR_lights_punctual` Directional, Point & Spot Lights (`PunctualLight`, `GlbAsset`, `Scene.lights`)**:
+  - Parses and validates root `extensions.KHR_lights_punctual.lights` (`directional`, `point`, and `spot` types, linear `color`, `intensity`, positive `range`, and `0 <= innerConeAngle < outerConeAngle <= pi/2`) plus node-level `extensions.KHR_lights_punctual.light` bindings in `load_glb()`, and registers `"KHR_lights_punctual"` in `SUPPORTED_GLTF_EXTENSIONS`.
+  - Transforms local `-Z` (`(0, 0, -1)`) light emission axes and positions through node hierarchies, `y_up_to_z_up`, `center`, and `scale`, attaching a `tuple[PunctualLight, ...]` on `GlbAsset.lights` (while preserving `isinstance(parts, list)` compatibility) and supporting `load_glb(..., return_lights=True)` plus automatic `Scene.add_asset(..., include_lights=True)` placement.
+  - Evaluates up to `MAX_PUNCTUAL_LIGHTS = 32` punctual lights per scene (`Scene(lights=...)`, `scene.add_light(...)`) in `surface.frag` with Khronos inverse-square + `(1 - (d / range)^4)^2` range windowing and quadratic spot-cone falloff across Cook-Torrance GGX, dual-normal clearcoat, planar reflections, and classic (`pbr=False`) shading.
+- **Verification & Security Hardening**:
+  - **63/63 passing tests** (`54` unit/PBR/loader/red-team tests, `3` ordered-pass tests, `6` manifest integrity tests) verified via `scripts/verify_release.sh`.
+
+### Verified Integrity Digests (`v0.2.3`)
+- `Ashen Core/SOURCE.sha256` (97 entries, `first_shot.py` `EXPECTED`): `2898c00650c0d894e79b0a391d532de4c7f3de254cd4d73018c3a1fe9fe4a298`
+- Deterministic `Ashen-Core-X-0.2.3.zip` (99 files): `81cbf9e3908588cc3b4614cfc0318e847df14d8da63d4b2d28337e9c9540c444`
+- `ashen_core-0.2.3-py3-none-any.whl`: `55b4edd891971665834033e9799f218dad7821e46373888ebb906307b190bc00`
+- `ashen_core-0.2.3.tar.gz`: `fb6cc0c8b567cf6a300d190b723e25496489e02dbfc2ba0736c7c8f06bfc92f9`
+
 ## v0.2.2 (2026-12-25)
 
 Cross-platform headless Linux OpenGL 3.3 Core (`EGL` / `X11` / `OSMesa`) and Windows `WGL` release of **Ashen Engine X** (`ashen-core 0.2.2`), adding full Khronos glTF 2.0 `KHR_materials_clearcoat` (dual-normal clearcoat lobe + roughness/factor/normal textures), `KHR_materials_emissive_strength` HDR emission scaling, `extensionsRequired` fail-closed validation, and multi-UV `TEXCOORD_0` + `TEXCOORD_1` support for baked `occlusionTexture` AO lightmaps and alpha-cutout shadows (`#13`).

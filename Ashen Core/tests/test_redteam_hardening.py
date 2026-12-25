@@ -13,6 +13,8 @@ import numpy as np
 import zlib
 from ashen_core import (
     EnvironmentMap,
+    MAX_PUNCTUAL_LIGHTS,
+    PunctualLight,
     UVTransform,
     load_environment,
     load_exr,
@@ -516,6 +518,71 @@ class ParserHardeningTests(unittest.TestCase):
             }, pos + uv_short))
             with self.assertRaises(ValueError):
                 load_glb(p_uv)
+
+    def test_khr_lights_punctual_and_scene_light_validation_guards(self):
+        for bad_kwargs in (
+            {"type": "area"},
+            {"type": "point", "intensity": -0.5},
+            {"type": "point", "intensity": True},
+            {"type": "point", "intensity": float("nan")},
+            {"type": "point", "range": 0.0},
+            {"type": "point", "range": -2.0},
+            {"type": "point", "range": True},
+            {"type": "point", "color": (-0.1, 0.5, 0.5)},
+            {"type": "point", "color": (True, 0.5, 0.5)},
+            {"type": "directional", "direction": (0.0, 0.0, 0.0)},
+            {"type": "spot", "inner_cone_angle": -0.1, "outer_cone_angle": 0.5},
+            {"type": "spot", "inner_cone_angle": 0.6, "outer_cone_angle": 0.5},
+            {"type": "spot", "inner_cone_angle": 0.2, "outer_cone_angle": 1.8},
+            {"type": "point", "name": 123},
+        ):
+            with self.assertRaises(ValueError):
+                PunctualLight(**bad_kwargs)
+
+        with self.assertRaises(TypeError):
+            Scene(lights=["not_a_light"])
+        with self.assertRaises(ValueError):
+            Scene(lights=[PunctualLight.point() for _ in range(MAX_PUNCTUAL_LIGHTS + 1)])
+
+        p = np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], dtype=np.float32)
+        pos = p.tobytes()
+        with tempfile.TemporaryDirectory() as tmp:
+            base_doc = {
+                "asset": {"version": "2.0"},
+                "scene": 0,
+                "scenes": [{"nodes": [0]}],
+                "meshes": [{"primitives": [{"attributes": {"POSITION": 0}}]}],
+                "bufferViews": [{"buffer": 0, "byteOffset": 0, "byteLength": len(pos)}],
+                "accessors": [{"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3"}],
+            }
+            bad_docs = [
+                {"extensions": "bad", "nodes": [{"mesh": 0}]},
+                {"extensions": {"KHR_lights_punctual": "bad"}, "nodes": [{"mesh": 0}]},
+                {"extensions": {"KHR_lights_punctual": {"lights": "bad"}}, "nodes": [{"mesh": 0}]},
+                {"extensions": {"KHR_lights_punctual": {"lights": [{"type": "laser"}]}}, "nodes": [{"mesh": 0}]},
+                {"extensions": {"KHR_lights_punctual": {"lights": [{"type": "point", "intensity": -1.0}]}}, "nodes": [{"mesh": 0}]},
+                {"extensions": {"KHR_lights_punctual": {"lights": [{"type": "point", "intensity": True}]}}, "nodes": [{"mesh": 0}]},
+                {"extensions": {"KHR_lights_punctual": {"lights": [{"type": "point", "range": 0.0}]}}, "nodes": [{"mesh": 0}]},
+                {"extensions": {"KHR_lights_punctual": {"lights": [{"type": "point", "color": [1.0, -0.1, 0.0]}]}}, "nodes": [{"mesh": 0}]},
+                {"extensions": {"KHR_lights_punctual": {"lights": [{"type": "spot"}]}}, "nodes": [{"mesh": 0}]},
+                {
+                    "extensions": {"KHR_lights_punctual": {"lights": [{"type": "spot", "spot": {"innerConeAngle": 0.8, "outerConeAngle": 0.4}}]}},
+                    "nodes": [{"mesh": 0}],
+                },
+                {"nodes": [{"mesh": 0, "extensions": {"KHR_lights_punctual": {"light": 0}}}]},
+                {
+                    "extensions": {"KHR_lights_punctual": {"lights": [{"type": "directional"}]}},
+                    "nodes": [{"mesh": 0, "scale": [1.0, 1.0, 0.0], "extensions": {"KHR_lights_punctual": {"light": 0}}}],
+                },
+            ]
+            for idx, patch_doc in enumerate(bad_docs):
+                doc = dict(base_doc)
+                doc.update(patch_doc)
+                p_glb = Path(tmp) / f"bad_light_{idx}.glb"
+                p_glb.write_bytes(_pack_glb(doc, pos))
+                with self.assertRaises(ValueError):
+                    load_glb(p_glb)
+
 
 class RendererAndPipelineHardeningTests(unittest.TestCase):
     def test_renderer_geometry_and_backend_guards(self):

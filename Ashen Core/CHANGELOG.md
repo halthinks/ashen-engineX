@@ -1,3 +1,9 @@
+# Ashen Core 0.2.3 (ashen-engineX)
+
+glTF 2.0 punctual directional, point, and spot lighting release built on Ashen Core 0.2.2:
+
+- **glTF 2.0 `KHR_lights_punctual` (`PunctualLight`, `Scene.lights`, `Scene.add_light`, `GlbAsset.lights`)**: Full Khronos-compliant parsing, node-hierarchy / `y_up_to_z_up` / `center` / `scale` world transformation, and `Scene.add_asset(..., include_lights=True)` placement of `directional`, `point`, and `spot` lights (up to `MAX_PUNCTUAL_LIGHTS = 32` per scene) with physical inverse-square + `(1 - (d/range)^4)^2` range windowing and smooth quadratic inner/outer cone attenuation across Cook-Torrance GGX, dual-normal clearcoat, and classic shading in `surface.frag`.
+
 # Ashen Core 0.2.2 (ashen-engineX)
 
 glTF 2.0 dual-normal clearcoat, HDR emissive strength, and multi-UV (`TEXCOORD_1`) lightmap release built on Ashen Core 0.2.1:

@@ -1,12 +1,12 @@
-# Modified in 2026 by halthinks (ashen-engineX 0.2.2) from Ashen Core 0.1.0rc6:
-# bumped version to 0.2.2, migrated to PEP 639 SPDX license metadata, and added Python 3.10+ compatibility ranges.
+# Modified in 2026 by halthinks (ashen-engineX 0.2.3) from Ashen Core 0.1.0rc6:
+# bumped version to 0.2.3, migrated to PEP 639 SPDX license metadata, and added Python 3.10+ compatibility ranges.
 [build-system]
 requires = ["setuptools>=77.0,<86", "packaging>=24.2"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "ashen-core"
-version = "0.2.2"
+version = "0.2.3"
 license = "Apache-2.0 AND CC-BY-4.0"
 license-files = ["LICENSE.txt", "CC-BY-4.0.txt", "NOTICE", "NOTICES.md"]
 description = "A programmable offscreen OpenGL 3.3 PBR renderer for cinematic procedural and 3D mesh scenes"

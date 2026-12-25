@@ -244,10 +244,50 @@ def write_demo_textured_glb(dest: Path) -> Path:
     bin_blob = b"".join(pieces)
     gltf = {
         "asset": {"version": "2.0", "generator": "ashen-engineX glb_prores_studio"},
-        "extensionsUsed": ["KHR_texture_transform", "KHR_materials_clearcoat", "KHR_materials_emissive_strength"],
+        "extensionsUsed": [
+            "KHR_texture_transform",
+            "KHR_materials_clearcoat",
+            "KHR_materials_emissive_strength",
+            "KHR_lights_punctual",
+        ],
+        "extensions": {
+            "KHR_lights_punctual": {
+                "lights": [
+                    {
+                        "name": "WarmCrownSpot",
+                        "type": "spot",
+                        "color": [1.0, 0.86, 0.68],
+                        "intensity": 14.0,
+                        "range": 9.0,
+                        "spot": {"innerConeAngle": 0.18, "outerConeAngle": 0.72},
+                    },
+                    {
+                        "name": "CyanRimPoint",
+                        "type": "point",
+                        "color": [0.22, 0.82, 1.0],
+                        "intensity": 6.5,
+                        "range": 7.5,
+                    },
+                ]
+            }
+        },
         "scene": 0,
-        "scenes": [{"nodes": [0, 1, 2, 3]}],
-        "nodes": [{"mesh": 0}, {"mesh": 1}, {"mesh": 2}, {"mesh": 3}],
+        "scenes": [{"nodes": [0, 1, 2, 3, 4, 5]}],
+        "nodes": [
+            {"mesh": 0},
+            {"mesh": 1},
+            {"mesh": 2},
+            {"mesh": 3},
+            {
+                "translation": [0.0, 3.1, 0.0],
+                "rotation": [-0.70710678, 0.0, 0.0, 0.70710678],
+                "extensions": {"KHR_lights_punctual": {"light": 0}},
+            },
+            {
+                "translation": [1.85, 1.35, -1.65],
+                "extensions": {"KHR_lights_punctual": {"light": 1}},
+            },
+        ],
         "meshes": meshes_json,
         "images": images_json,
         "textures": textures_json,
