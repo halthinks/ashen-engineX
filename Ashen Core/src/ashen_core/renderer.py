@@ -1,5 +1,5 @@
-# Modified in 2026 by halthinks (ashen-engineX 0.2.2) from Ashen Core 0.1.0rc6:
-# added headless Linux EGL/X11/OSMesa context selection, device_index, PBR/texture/UVTransform/EnvironmentMap bindings, and matrix/lifecycle hardening.
+# Modified in 2026 by halthinks (ashen-engineX 0.2.3) from Ashen Core 0.1.0rc6:
+# added headless Linux EGL/X11/OSMesa context selection, device_index, PBR/texture/UVTransform/EnvironmentMap/PunctualLight bindings, and matrix/lifecycle hardening.
 """Offscreen OpenGL pipeline. All targets belong to one Renderer."""
 from contextlib import ExitStack
 from importlib.resources import files
@@ -11,7 +11,7 @@ import sys
 import moderngl as gl
 import numpy as np
 
-from .scene import Camera, EnvironmentMap, Scene, TextureMap, unit, vector, view_matrix
+from .scene import MAX_PUNCTUAL_LIGHTS, Camera, EnvironmentMap, PunctualLight, Scene, TextureMap, unit, vector, view_matrix
 
 _VALID_BACKENDS = frozenset({"auto", "default", "egl", "x11", "osmesa", "wgl", "cgl", "headless"})
 _VERTEX_FORMAT = "3f 3f 2f 2f 3f 3f 1f 2f 3f"
@@ -88,6 +88,8 @@ def _matrix(program, name, value):
 
 
 _ALPHA_MODE_IDS = {"OPAQUE": 0, "MASK": 1, "BLEND": 2}
+_LIGHT_TYPE_IDS = {"directional": 0.0, "point": 1.0, "spot": 2.0}
+_ZERO_VEC4 = (0.0, 0.0, 0.0, 0.0)
 _MAX_SORTED_BLEND_TRIS = 250_000
 
 
@@ -314,6 +316,14 @@ class Renderer:
             raise ValueError("scene.env_rotation must be finite")
         if not isinstance(scene.env_background, bool):
             raise ValueError("scene.env_background must be a bool")
+        if isinstance(scene.lights, (str, bytes)) or not hasattr(scene.lights, "__iter__"):
+            raise TypeError("scene.lights must be a sequence of PunctualLight instances")
+        punctual_lights = list(scene.lights)
+        if len(punctual_lights) > MAX_PUNCTUAL_LIGHTS:
+            raise ValueError(f"Scene supports at most {MAX_PUNCTUAL_LIGHTS} punctual lights (got {len(punctual_lights)})")
+        for pl in punctual_lights:
+            if not isinstance(pl, PunctualLight):
+                raise TypeError("scene.lights items must be PunctualLight instances")
 
         horizon, zenith = vector(scene.horizon, "horizon"), vector(scene.zenith, "zenith")
         fill_color = vector(scene.fill_color, "fill_color")
@@ -454,9 +464,39 @@ class Renderer:
                                 ("env_map", 8), ("clearcoat_map", 9), ("clearcoat_roughness_map", 10),
                                 ("clearcoat_normal_map", 11),
                                 ("has_env_map", has_env), ("env_background_on", use_env_sky),
-                                ("env_intensity", env_intensity), ("env_rot_rad", env_rot_rad), ("env_max_mip", env_max_mip)):
+                                ("env_intensity", env_intensity), ("env_rot_rad", env_rot_rad), ("env_max_mip", env_max_mip),
+                                ("punctual_light_count", len(punctual_lights))):
                 if name in program:
                     program[name].value = value
+            if punctual_lights:
+                pad_n = MAX_PUNCTUAL_LIGHTS - len(punctual_lights)
+                pos_type_u = []
+                dir_range_u = []
+                col_scale_u = []
+                spot_off_u = []
+                for pl in punctual_lights:
+                    px, py, pz = pl.position
+                    dx, dy, dz = pl.direction
+                    cr, cg, cb = pl.color
+                    ang_scale, ang_offset = pl.spot_scale_offset()
+                    pos_type_u.append((px, py, pz, _LIGHT_TYPE_IDS[pl.type]))
+                    dir_range_u.append((dx, dy, dz, float(pl.range) if pl.range is not None else 0.0))
+                    col_scale_u.append((cr * pl.intensity, cg * pl.intensity, cb * pl.intensity, ang_scale))
+                    spot_off_u.append((ang_offset, 0.0, 0.0, 0.0))
+                if pad_n > 0:
+                    pad_list = [_ZERO_VEC4] * pad_n
+                    pos_type_u.extend(pad_list)
+                    dir_range_u.extend(pad_list)
+                    col_scale_u.extend(pad_list)
+                    spot_off_u.extend(pad_list)
+                if "punctual_pos_type" in program:
+                    program["punctual_pos_type"].value = pos_type_u
+                if "punctual_dir_range" in program:
+                    program["punctual_dir_range"].value = dir_range_u
+                if "punctual_color_scale" in program:
+                    program["punctual_color_scale"].value = col_scale_u
+                if "punctual_spot_offset" in program:
+                    program["punctual_spot_offset"].value = spot_off_u
             self.shadow.use(0)
             self.caster_slope.use(2)
             program["caster_slope_map"].value = 2
