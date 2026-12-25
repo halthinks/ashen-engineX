@@ -384,5 +384,36 @@ class LinuxBackendSelectionTests(unittest.TestCase):
             self.assertTrue(cli_seq_nopng.is_file())
             self.assertEqual(list(Path(tmp).glob("*.png")), [])
 
+    def test_macos_cgl_backend_and_python315_cli_help(self):
+        import io
+        from contextlib import redirect_stdout
+        from ashen_core import cli
+
+        fake_ctx = MagicMock()
+        with patch("ashen_core.renderer.sys.platform", "darwin"), \
+             patch.dict(os.environ, {}, clear=False), \
+             patch("ashen_core.renderer.gl.create_standalone_context", return_value=fake_ctx) as mock_gl:
+            os.environ.pop("ASHEN_GL_BACKEND", None)
+            ctx, used = _create_context(require=330)
+            self.assertIs(ctx, fake_ctx)
+            self.assertEqual(used, "cgl")
+            mock_gl.assert_called_once_with(require=330)
+
+        with patch("ashen_core.renderer.sys.platform", "darwin"), \
+             patch("ashen_core.renderer.gl.create_standalone_context", return_value=fake_ctx) as mock_gl2:
+            ctx2, used2 = _create_context(require=330, backend="cgl")
+            self.assertIs(ctx2, fake_ctx)
+            self.assertEqual(used2, "cgl")
+            mock_gl2.assert_called_once_with(require=330)
+
+        # Ensure `ashen --help` and `ashen encode --help` succeed cleanly on Python 3.10-3.15+ (no unescaped % format specifiers)
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            with self.assertRaises(SystemExit) as cm:
+                cli.main(["encode", "--help"])
+            self.assertEqual(cm.exception.code, 0)
+        self.assertIn("frame_", buf.getvalue())
+
+
 if __name__ == "__main__":
     unittest.main()

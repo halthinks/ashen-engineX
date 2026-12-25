@@ -53,7 +53,7 @@ def compatible():
         return (arch in ("amd64", "x86_64")
                 and sys.version_info[:2] == (3, 14) and sys.version_info.micro >= 10
                 and sys.version_info.releaselevel == "final")
-    if sys.platform.startswith("linux"):
+    if sys.platform.startswith("linux") or sys.platform == "darwin":
         return arch in ("amd64", "x86_64", "aarch64", "arm64") and sys.version_info >= (3, 10)
     return False
 
@@ -64,8 +64,8 @@ def check_seed(version, wheel):
 
 
 def preflight():
-    if sys.platform.startswith("linux"):
-        require(compatible(), "Use 64-bit Linux (x86_64/arm64) with CPython 3.10 or later.")
+    if sys.platform.startswith("linux") or sys.platform == "darwin":
+        require(compatible(), "Use 64-bit Linux or macOS (x86_64/arm64) with CPython 3.10 or later.")
         return {"python": platform.python_version(), "platform": sys.platform}, None
     require(compatible() and sys.prefix == sys.base_prefix and sys.flags.isolated and sys.dont_write_bytecode,
             "Use trusted Windows x64 base CPython 3.14.10 or later in 3.14 with -I -B.")
@@ -132,6 +132,12 @@ def local_folder(folder):
                 and not folder.lstat().st_file_attributes & 1024,
                 "Use an unlinked directory on a local disk.")
     else:
+        if sys.platform == "darwin":
+            s_abs = str(folder)
+            for root_link in ("/tmp/", "/var/"):
+                if s_abs.startswith(root_link):
+                    folder = Path("/private" + s_abs)
+                    break
         require(folder.resolve() == folder and folder.is_dir() and not folder.is_symlink(),
                 "Use an unlinked directory on a local disk.")
     return folder
@@ -154,7 +160,7 @@ def prepare(work, python, locks, wheels, download, stage_only=False):
     info, seed_wheel = preflight()
     require(bool(wheels) != download and not (stage_only and not download),
             "Select a verified local set or an explicitly approved download.")
-    if sys.platform.startswith("linux"):
+    if sys.platform.startswith("linux") or sys.platform == "darwin":
         require(not stage_only, "--stage-only is only used with the Windows binary locks.")
         validated = None
         if wheels is not None:

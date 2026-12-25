@@ -164,7 +164,7 @@ class PbrAndLoaderTests(unittest.TestCase):
     def test_version_and_pbr_sequence(self):
         import ashen_core
         from ashen_core import render_sequence
-        self.assertEqual(ashen_core.__version__, "0.2.5")
+        self.assertEqual(ashen_core.__version__, "0.2.6")
         scene = Scene(pbr=True, exposure=1.1)
         scene.add(box(1.0, 1.0, 1.0), Material("#d6a856", roughness=0.25, metallic=0.9, clearcoat=0.5))
         with tempfile.TemporaryDirectory() as tmp, Renderer(96, 64, shadow_size=128, samples=1) as renderer:
@@ -1708,6 +1708,203 @@ class PbrAndLoaderTests(unittest.TestCase):
                 self.assertGreater(int(left_spec[0]), int(left_spec[2]) + 85)
                 self.assertGreater(int(left_spec[0]), int(right_ar[0]) + 100)
                 self.assertLess(int(right_ar.max()), 30)
+
+
+    def test_khr_materials_volume_beer_lambert_and_thickness_texture(self):
+        from PIL import Image
+        import io as _io
+
+        with tempfile.TemporaryDirectory() as tmp:
+            # Left half thin (.g = 10 -> near-zero absorption), right half thick (.g = 255 -> strong Beer-Lambert emerald absorption)
+            vol_arr = np.zeros((16, 16, 3), dtype=np.uint8)
+            vol_arr[:, :, 0] = 255
+            vol_arr[:, :8, 1] = 10
+            vol_arr[:, 8:, 1] = 255
+            vbuf = _io.BytesIO()
+            Image.fromarray(vol_arr, mode="RGB").save(vbuf, format="PNG")
+            vol_png = vbuf.getvalue()
+
+            pos = np.array([[-1.2, -1.2, 0.0], [1.2, -1.2, 0.0], [1.2, 1.2, 0.0], [-1.2, 1.2, 0.0]], dtype="<f4").tobytes()
+            nrm = np.array([[0.0, 0.0, 1.0]] * 4, dtype="<f4").tobytes()
+            uvs = np.array([[0.0, 1.0], [1.0, 1.0], [1.0, 0.0], [0.0, 0.0]], dtype="<f4").tobytes()
+            idx = np.array([0, 1, 2, 0, 2, 3], dtype="<u2").tobytes()
+            idx_pad = idx + b"\x00" * ((4 - len(idx) % 4) % 4)
+            png_off = len(pos) + len(nrm) + len(uvs) + len(idx_pad)
+            bin_blob = pos + nrm + uvs + idx_pad + vol_png
+            bin_blob += b"\x00" * ((4 - len(bin_blob) % 4) % 4)
+
+            gltf = {
+                "asset": {"version": "2.0"},
+                "extensionsUsed": ["KHR_materials_transmission", "KHR_materials_volume", "KHR_materials_ior"],
+                "extensionsRequired": ["KHR_materials_transmission", "KHR_materials_volume", "KHR_materials_ior"],
+                "scene": 0,
+                "scenes": [{"nodes": [0]}],
+                "nodes": [{"mesh": 0, "scale": [1.0, 1.0, 1.0]}],
+                "materials": [{
+                    "pbrMetallicRoughness": {"baseColorFactor": [1.0, 1.0, 1.0, 1.0], "metallicFactor": 0.0, "roughnessFactor": 0.05},
+                    "extensions": {
+                        "KHR_materials_ior": {"ior": 1.52},
+                        "KHR_materials_transmission": {"transmissionFactor": 1.0, "transmissionTexture": {"index": 0}},
+                        "KHR_materials_volume": {
+                            "thicknessFactor": 2.0,
+                            "thicknessTexture": {"index": 0},
+                            "attenuationDistance": 0.5,
+                            "attenuationColor": [0.02, 0.92, 0.15],
+                        },
+                    },
+                }],
+                "textures": [{"source": 0}],
+                "images": [{"bufferView": 4, "mimeType": "image/png"}],
+                "meshes": [{"primitives": [{"attributes": {"POSITION": 0, "NORMAL": 1, "TEXCOORD_0": 2}, "indices": 3, "material": 0}]}],
+                "bufferViews": [
+                    {"buffer": 0, "byteOffset": 0, "byteLength": len(pos)},
+                    {"buffer": 0, "byteOffset": len(pos), "byteLength": len(nrm)},
+                    {"buffer": 0, "byteOffset": len(pos) + len(nrm), "byteLength": len(uvs)},
+                    {"buffer": 0, "byteOffset": len(pos) + len(nrm) + len(uvs), "byteLength": len(idx)},
+                    {"buffer": 0, "byteOffset": png_off, "byteLength": len(vol_png)},
+                ],
+                "accessors": [
+                    {"bufferView": 0, "componentType": 5126, "count": 4, "type": "VEC3", "min": [-1.2, -1.2, 0.0], "max": [1.2, 1.2, 0.0]},
+                    {"bufferView": 1, "componentType": 5126, "count": 4, "type": "VEC3"},
+                    {"bufferView": 2, "componentType": 5126, "count": 4, "type": "VEC2"},
+                    {"bufferView": 3, "componentType": 5123, "count": 6, "type": "SCALAR"},
+                ],
+                "buffers": [{"byteLength": len(bin_blob)}],
+            }
+            jb = json.dumps(gltf).encode("utf-8")
+            jb += b" " * ((4 - len(jb) % 4) % 4)
+            glb_path = Path(tmp) / "volume_glass.glb"
+            glb_path.write_bytes(
+                struct.pack("<4sII", b"glTF", 2, 12 + 8 + len(jb) + 8 + len(bin_blob))
+                + struct.pack("<II", len(jb), 0x4E4F534A) + jb
+                + struct.pack("<II", len(bin_blob), 0x004E4942) + bin_blob
+            )
+
+            parts = load_glb(glb_path, y_up_to_z_up=False)
+            pane_mesh, vol_mat = parts[0]
+            self.assertIn("KHR_materials_volume", ashen_core.SUPPORTED_GLTF_EXTENSIONS)
+            self.assertAlmostEqual(vol_mat.thickness, 2.0, places=5)
+            self.assertAlmostEqual(vol_mat.attenuation_distance, 0.5, places=5)
+            self.assertAlmostEqual(vol_mat.attenuation_color[1], 0.92, places=5)
+
+            with Renderer(128, 128, shadow_size=256, samples=2) as renderer:
+                cam = Camera.look_at((0.0, -0.01, 2.8), (0.0, 0.0, 0.0), fov=45.0)
+                sc = Scene(sun=Sun(direction=(0.0, -0.2, 0.98), power=3.2, color=(1.0, 1.0, 1.0)), ambient=0.4, fog=0.0, pbr=True, fill_power=0.0)
+                # Bright white backdrop behind z=0 glass pane
+                sc.add(box(4.0, 4.0, 0.2), Material("#ffffff", roughness=0.8, metallic=0.0), position=(0.0, 0.0, -0.8))
+                sc.add(pane_mesh, vol_mat, position=(0.0, 0.0, 0.0))
+                img = renderer.render(sc, cam)
+                thin_left = img[64, 40]   # .g = 10 -> minimal absorption -> bright neutral white
+                thick_right = img[64, 88] # .g = 255 -> strong Beer-Lambert red/blue absorption -> vivid emerald green (G >> R)
+                self.assertGreater(int(thin_left[0]), int(thick_right[0]) + 80)
+                self.assertGreater(int(thick_right[1]), int(thick_right[0]) + 80)
+
+    def test_khr_materials_unlit_and_iridescence_thin_film(self):
+        from PIL import Image
+        import io as _io
+
+        with tempfile.TemporaryDirectory() as tmp:
+            # Iridescence thickness map (16x16): left half .g = 40 (~210nm), right half .g = 220 (~465nm) -> distinct interference hues!
+            ir_arr = np.full((16, 16, 3), 255, dtype=np.uint8)
+            ir_arr[:, :8, 1] = 40
+            ir_arr[:, 8:, 1] = 220
+            ibuf = _io.BytesIO()
+            Image.fromarray(ir_arr, mode="RGB").save(ibuf, format="PNG")
+            ir_png = ibuf.getvalue()
+
+            pos = np.array([[-1.0, -1.0, 0.0], [1.0, -1.0, 0.0], [1.0, 1.0, 0.0], [-1.0, 1.0, 0.0]], dtype="<f4").tobytes()
+            nrm = np.array([[0.0, 0.0, 1.0]] * 4, dtype="<f4").tobytes()
+            uvs = np.array([[0.0, 1.0], [1.0, 1.0], [1.0, 0.0], [0.0, 0.0]], dtype="<f4").tobytes()
+            idx = np.array([0, 1, 2, 0, 2, 3], dtype="<u2").tobytes()
+            idx_pad = idx + b"\x00" * ((4 - len(idx) % 4) % 4)
+            png_off = len(pos) + len(nrm) + len(uvs) + len(idx_pad)
+            bin_blob = pos + nrm + uvs + idx_pad + ir_png
+            bin_blob += b"\x00" * ((4 - len(bin_blob) % 4) % 4)
+
+            gltf = {
+                "asset": {"version": "2.0"},
+                "extensionsUsed": ["KHR_materials_unlit", "KHR_materials_iridescence"],
+                "extensionsRequired": ["KHR_materials_unlit", "KHR_materials_iridescence"],
+                "scene": 0,
+                "scenes": [{"nodes": [0, 1]}],
+                "nodes": [{"mesh": 0}, {"mesh": 1}],
+                "materials": [
+                    {
+                        "pbrMetallicRoughness": {"baseColorFactor": [0.85, 0.12, 0.25, 1.0]},
+                        "extensions": {"KHR_materials_unlit": {}},
+                    },
+                    {
+                        "pbrMetallicRoughness": {"baseColorFactor": [0.55, 0.55, 0.58, 1.0], "metallicFactor": 0.90, "roughnessFactor": 0.05},
+                        "extensions": {
+                            "KHR_materials_iridescence": {
+                                "iridescenceFactor": 1.0,
+                                "iridescenceIor": 1.65,
+                                "iridescenceThicknessMinimum": 150.0,
+                                "iridescenceThicknessMaximum": 500.0,
+                                "iridescenceTexture": {"index": 0},
+                                "iridescenceThicknessTexture": {"index": 0},
+                            }
+                        },
+                    },
+                ],
+                "textures": [{"source": 0}],
+                "images": [{"bufferView": 4, "mimeType": "image/png"}],
+                "meshes": [
+                    {"primitives": [{"attributes": {"POSITION": 0, "NORMAL": 1, "TEXCOORD_0": 2}, "indices": 3, "material": 0}]},
+                    {"primitives": [{"attributes": {"POSITION": 0, "NORMAL": 1, "TEXCOORD_0": 2}, "indices": 3, "material": 1}]},
+                ],
+                "bufferViews": [
+                    {"buffer": 0, "byteOffset": 0, "byteLength": len(pos)},
+                    {"buffer": 0, "byteOffset": len(pos), "byteLength": len(nrm)},
+                    {"buffer": 0, "byteOffset": len(pos) + len(nrm), "byteLength": len(uvs)},
+                    {"buffer": 0, "byteOffset": len(pos) + len(nrm) + len(uvs), "byteLength": len(idx)},
+                    {"buffer": 0, "byteOffset": png_off, "byteLength": len(ir_png)},
+                ],
+                "accessors": [
+                    {"bufferView": 0, "componentType": 5126, "count": 4, "type": "VEC3", "min": [-1.0, -1.0, 0.0], "max": [1.0, 1.0, 0.0]},
+                    {"bufferView": 1, "componentType": 5126, "count": 4, "type": "VEC3"},
+                    {"bufferView": 2, "componentType": 5126, "count": 4, "type": "VEC2"},
+                    {"bufferView": 3, "componentType": 5123, "count": 6, "type": "SCALAR"},
+                ],
+                "buffers": [{"byteLength": len(bin_blob)}],
+            }
+            jb = json.dumps(gltf).encode("utf-8")
+            jb += b" " * ((4 - len(jb) % 4) % 4)
+            glb_path = Path(tmp) / "unlit_irid.glb"
+            glb_path.write_bytes(
+                struct.pack("<4sII", b"glTF", 2, 12 + 8 + len(jb) + 8 + len(bin_blob))
+                + struct.pack("<II", len(jb), 0x4E4F534A) + jb
+                + struct.pack("<II", len(bin_blob), 0x004E4942) + bin_blob
+            )
+
+            parts = load_glb(glb_path, y_up_to_z_up=False)
+            unlit_mesh, unlit_mat = parts[0]
+            irid_mesh, irid_mat = parts[1]
+            self.assertIn("KHR_materials_unlit", ashen_core.SUPPORTED_GLTF_EXTENSIONS)
+            self.assertIn("KHR_materials_iridescence", ashen_core.SUPPORTED_GLTF_EXTENSIONS)
+            self.assertTrue(unlit_mat.unlit)
+            self.assertAlmostEqual(irid_mat.iridescence, 1.0, places=5)
+            self.assertAlmostEqual(irid_mat.iridescence_ior, 1.65, places=5)
+
+            with Renderer(128, 128, shadow_size=256, samples=2) as renderer:
+                cam = Camera.look_at((0.0, -0.01, 2.4), (0.0, 0.0, 0.0), fov=45.0)
+                # 1. Pitch-black zero-light scene: unlit material still emits exact vivid crimson sRGB!
+                sc_dark = Scene(sun=Sun(power=0.0), ambient=0.0, fog=0.0, pbr=True, fill_power=0.0)
+                sc_dark.add(unlit_mesh, unlit_mat)
+                px_unlit = renderer.render(sc_dark, cam)[64, 64]
+                self.assertGreater(int(px_unlit[0]), 210)
+                self.assertLess(int(px_unlit[1]), 115)
+
+                # 2. Neutral white HDR environment: thin-film iridescence splits left vs right thickness bands into distinct spectral colors!
+                emap = EnvironmentMap.from_array(np.full((32, 64, 3), 2.2, dtype=np.float32))
+                sc_irid = Scene(sun=Sun(power=0.0), ambient=0.0, fog=0.0, pbr=True, fill_power=0.0, env_map=emap, env_background=False)
+                sc_irid.add(irid_mesh, irid_mat)
+                img_irid = renderer.render(sc_irid, cam)
+                left_film = img_irid[64, 42].astype(int)
+                right_film = img_irid[64, 86].astype(int)
+                # Non-neutral chromatic interference (R, G, B diverge strongly) AND left vs right thickness bands differ significantly!
+                self.assertGreater(int(np.ptp(left_film)) + int(np.ptp(right_film)), 45)
+                self.assertGreater(int(np.abs(left_film - right_film).max()), 35)
 
 
 if __name__ == "__main__":

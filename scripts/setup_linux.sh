@@ -37,7 +37,7 @@ fi
 
 # On Google Colab / GPU containers, libEGL_nvidia.so.0 is often mounted (e.g. /usr/lib64-nvidia)
 # without /usr/share/glvnd/egl_vendor.d/10_nvidia.json, causing libglvnd to fall back to Mesa llvmpipe.
-if command -v nvidia-smi >/dev/null 2>&1 && [ ! -f /usr/share/glvnd/egl_vendor.d/10_nvidia.json ]; then
+if command -v nvidia-smi >/dev/null 2>&1 && [ ! -f /usr/share/glvnd/egl_vendor.d/10_nvidia.json ] && [ -w /usr/share/glvnd/egl_vendor.d -o "$(id -u)" -eq 0 ]; then
     NVIDIA_EGL="$(ldconfig -p 2>/dev/null | awk -F'=> ' '/libEGL_nvidia\.so\.0/{print $2; exit}' || true)"
     if [ -z "${NVIDIA_EGL}" ]; then
         for cand in /usr/lib64-nvidia/libEGL_nvidia.so.0 /usr/lib/x86_64-linux-gnu/libEGL_nvidia.so.0 /usr/local/nvidia/lib64/libEGL_nvidia.so.0; do

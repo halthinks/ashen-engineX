@@ -50,7 +50,7 @@ def _nvidia_egl_hint(device: dict, backend: str, *, platform: str | None = None)
 
 
 def _add_gl_args(cmd):
-    cmd.add_argument("--backend", default=None, choices=("auto", "default", "egl", "x11", "osmesa", "wgl", "cgl", "headless"), help="OpenGL context backend (auto, egl, x11, osmesa)")
+    cmd.add_argument("--backend", default=None, choices=("auto", "default", "egl", "x11", "osmesa", "wgl", "cgl", "headless"), help="OpenGL context backend (auto, egl, cgl, wgl, x11, osmesa)")
     cmd.add_argument("--device-index", type=int, default=None, help="EGL GPU device index on Linux")
 
 
@@ -86,7 +86,7 @@ def main(argv=None):
                 cmd.add_argument("--mp4", type=Path, default=None, help="optional video output path (.mp4 for H.264/HEVC or .mov for ProRes 422)")
                 cmd.add_argument("--no-pngs", action="store_true", help="stream frames directly into --mp4 without writing intermediate PNGs")
 
-    enc_cmd = sub.add_parser("encode", help="encode an existing frame_%06d.png folder to BT.709 H.264/HEVC (.mp4) or 10-bit ProRes 422 (.mov)")
+    enc_cmd = sub.add_parser("encode", help="encode an existing frame_%%06d.png folder to BT.709 H.264/HEVC (.mp4) or 10-bit ProRes 422 (.mov)")
     enc_cmd.add_argument("--input", type=Path, required=True, help="directory containing frame_XXXXXX.png")
     enc_cmd.add_argument("--output", type=Path, required=True, help="destination .mp4 (H.264/HEVC) or .mov (ProRes 422) file")
     enc_cmd.add_argument("--codec", default="h264", choices=_CLI_CODECS, help="video codec (h264, h264_nvenc, hevc, hevc_nvenc, prores)")
