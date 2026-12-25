@@ -163,7 +163,7 @@ class PbrAndLoaderTests(unittest.TestCase):
     def test_version_and_pbr_sequence(self):
         import ashen_core
         from ashen_core import render_sequence
-        self.assertEqual(ashen_core.__version__, "0.2.3")
+        self.assertEqual(ashen_core.__version__, "0.2.4")
         scene = Scene(pbr=True, exposure=1.1)
         scene.add(box(1.0, 1.0, 1.0), Material("#d6a856", roughness=0.25, metallic=0.9, clearcoat=0.5))
         with tempfile.TemporaryDirectory() as tmp, Renderer(96, 64, shadow_size=128, samples=1) as renderer:
@@ -1288,6 +1288,219 @@ class PbrAndLoaderTests(unittest.TestCase):
                 self.assertGreater(int(img[64, 34, 1]), int(img[64, 34, 0]) + 70)
                 self.assertGreater(int(img[64, 94, 0]), int(img[64, 94, 1]) + 70)
                 self.assertGreater(int(img[64, 64, 2]), 35)
+
+
+    def test_gltf_tangent_vec4_mikktspace_and_mirrored_handedness(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            # Normal map with strong +Y (green=245 -> upward normal tilt) and +X (red=195 -> rightward tilt)
+            nmap = np.full((8, 8, 3), [195, 245, 185], dtype=np.uint8)
+            nbuf = io.BytesIO()
+            Image.fromarray(nmap, "RGB").save(nbuf, format="PNG")
+            norm_png = nbuf.getvalue()
+
+            # Two coplanar quads in XY plane facing +Z:
+            # Quad 0 (left, x in [-2.2, -0.2]): standard UVs u: 0->1 (+X), v: 1->0 (+Y), tangent=(+1, 0, 0, +1)
+            # Quad 1 (right, x in [0.2, 2.2]): mirrored UVs u: 1->0 (+X -> dP/du = -X!), v: 1->0 (+Y), tangent=(-1, 0, 0, -1)
+            positions = np.array([
+                [-2.2, -1.0, 0.0], [-0.2, -1.0, 0.0], [-0.2, 1.0, 0.0], [-2.2, 1.0, 0.0],
+                [0.2, -1.0, 0.0], [2.2, -1.0, 0.0], [2.2, 1.0, 0.0], [0.2, 1.0, 0.0],
+            ], dtype=np.float32)
+            normals = np.array([[0.0, 0.0, 1.0]] * 8, dtype=np.float32)
+            uvs = np.array([
+                [0.0, 1.0], [1.0, 1.0], [1.0, 0.0], [0.0, 0.0],
+                [1.0, 1.0], [0.0, 1.0], [0.0, 0.0], [1.0, 0.0],
+            ], dtype=np.float32)
+            tangents = np.array([
+                [1.0, 0.0, 0.0, 1.0], [1.0, 0.0, 0.0, 1.0], [1.0, 0.0, 0.0, 1.0], [1.0, 0.0, 0.0, 1.0],
+                [-1.0, 0.0, 0.0, -1.0], [-1.0, 0.0, 0.0, -1.0], [-1.0, 0.0, 0.0, -1.0], [-1.0, 0.0, 0.0, -1.0],
+            ], dtype=np.float32)
+            indices = np.array([0, 1, 2, 0, 2, 3, 4, 5, 6, 4, 6, 7], dtype=np.uint16)
+
+            chunks = [positions.tobytes(), normals.tobytes(), uvs.tobytes(), tangents.tobytes(), indices.tobytes(), norm_png]
+            bvs, padded, cur = [], [], 0
+            for piece in chunks:
+                bvs.append({"buffer": 0, "byteOffset": cur, "byteLength": len(piece)})
+                pad = (4 - len(piece) % 4) % 4
+                padded.append(piece + (b"\x00" * pad))
+                cur += len(piece) + pad
+            bin_blob = b"".join(padded)
+
+            gltf = {
+                "asset": {"version": "2.0"},
+                "scene": 0,
+                "scenes": [{"nodes": [0]}],
+                "nodes": [{"mesh": 0}],
+                "meshes": [{
+                    "primitives": [{
+                        "attributes": {"POSITION": 0, "NORMAL": 1, "TEXCOORD_0": 2, "TANGENT": 3},
+                        "indices": 4,
+                        "material": 0,
+                    }]
+                }],
+                "images": [{"bufferView": 5, "mimeType": "image/png"}],
+                "textures": [{"source": 0}],
+                "materials": [{
+                    "pbrMetallicRoughness": {"baseColorFactor": [0.85, 0.85, 0.85, 1.0], "metallicFactor": 0.0, "roughnessFactor": 0.45},
+                    "normalTexture": {"index": 0, "scale": 1.0},
+                }],
+                "bufferViews": bvs,
+                "accessors": [
+                    {"bufferView": 0, "componentType": 5126, "count": 8, "type": "VEC3"},
+                    {"bufferView": 1, "componentType": 5126, "count": 8, "type": "VEC3"},
+                    {"bufferView": 2, "componentType": 5126, "count": 8, "type": "VEC2"},
+                    {"bufferView": 3, "componentType": 5126, "count": 8, "type": "VEC4"},
+                    {"bufferView": 4, "componentType": 5123, "count": 12, "type": "SCALAR"},
+                ],
+                "buffers": [{"byteLength": len(bin_blob)}],
+            }
+            jb = json.dumps(gltf).encode("utf-8")
+            jb += b" " * ((4 - len(jb) % 4) % 4)
+            glb_path = Path(tmp) / "tangent_mikkt.glb"
+            glb_path.write_bytes(
+                struct.pack("<4sII", b"glTF", 2, 12 + 8 + len(jb) + 8 + len(bin_blob))
+                + struct.pack("<II", len(jb), 0x4E4F534A) + jb
+                + struct.pack("<II", len(bin_blob), 0x004E4942) + bin_blob
+            )
+
+            parts = load_glb(glb_path, y_up_to_z_up=False)
+            mesh, mat = parts[0]
+            self.assertIsNotNone(mesh.tangents)
+            self.assertEqual(mesh.tangents.shape, (12, 4))
+            self.assertTrue(np.allclose(mesh.tangents[:6, 3], 1.0))
+            self.assertTrue(np.allclose(mesh.tangents[6:, 3], -1.0))
+
+            # Verify Mesh.compute_tangents() reproduces identical handedness (+1 on unmirrored quad, -1 on mirrored quad)
+            recomputed = Mesh(mesh.positions, mesh.normals, mesh.uvs).compute_tangents()
+            self.assertTrue(np.allclose(recomputed.tangents, mesh.tangents, atol=1e-5))
+
+            # Light coming from +Y (top): both quads have +G (upward) normal tilt, so BOTH must catch bright +Y light!
+            with Renderer(160, 96, shadow_size=256, samples=1) as renderer:
+                cam = Camera.look_at((0.0, -0.01, 4.2), (0.0, 0.0, 0.0), fov=45.0)
+                sc_top = Scene(
+                    sun=Sun(direction=(0.0, 0.88, 0.47), power=3.2, color=(1.0, 1.0, 1.0)),
+                    ambient=0.0, fog=0.0, horizon=(0.0, 0.0, 0.0), zenith=(0.0, 0.0, 0.0),
+                    pbr=True, fill_power=0.0,
+                )
+                sc_top.add(mesh, mat)
+                img_top = renderer.render(sc_top, cam)
+
+                sc_bot = Scene(
+                    sun=Sun(direction=(0.0, -0.88, 0.47), power=3.2, color=(1.0, 1.0, 1.0)),
+                    ambient=0.0, fog=0.0, horizon=(0.0, 0.0, 0.0), zenith=(0.0, 0.0, 0.0),
+                    pbr=True, fill_power=0.0,
+                )
+                sc_bot.add(mesh, mat)
+                img_bot = renderer.render(sc_bot, cam)
+
+                # Both unmirrored left quad (col 44) and mirrored right quad (col 116) tilt toward +Y, so +Y sun >> -Y sun on BOTH!
+                self.assertGreater(int(img_top[48, 44].mean()), int(img_bot[48, 44].mean()) + 55)
+                self.assertGreater(int(img_top[48, 116].mean()), int(img_bot[48, 116].mean()) + 55)
+
+    def test_khr_materials_ior_and_transmission_dielectric_glass(self):
+        # Verify Khronos KHR_materials_ior F0 formula including ior=0.0 infinite-IOR compatibility mode
+        self.assertAlmostEqual(Material("#ffffff", ior=1.5).dielectric_f0(), 0.04, places=6)
+        self.assertAlmostEqual(Material("#ffffff", ior=1.0).dielectric_f0(), 0.0, places=6)
+        self.assertAlmostEqual(Material("#ffffff", ior=0.0).dielectric_f0(), 1.0, places=6)
+        self.assertAlmostEqual(Material("#ffffff", ior=2.42).dielectric_f0(), (1.42 / 3.42) ** 2, places=6)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            # Transmission mask texture: left half R=255 (clear transmissive glass), right half R=0 (opaque white ceramic)
+            tr_arr = np.zeros((16, 16, 3), dtype=np.uint8)
+            tr_arr[:, :8, 0] = 255
+            tbuf = io.BytesIO()
+            Image.fromarray(tr_arr, "RGB").save(tbuf, format="PNG")
+            tr_png = tbuf.getvalue()
+
+            positions = np.array([[-1.2, -1.2, 0.0], [1.2, -1.2, 0.0], [1.2, 1.2, 0.0], [-1.2, 1.2, 0.0]], dtype=np.float32)
+            normals = np.array([[0.0, 0.0, 1.0]] * 4, dtype=np.float32)
+            uvs = np.array([[0.0, 1.0], [1.0, 1.0], [1.0, 0.0], [0.0, 0.0]], dtype=np.float32)
+            indices = np.array([0, 1, 2, 0, 2, 3], dtype=np.uint16)
+
+            chunks = [positions.tobytes(), normals.tobytes(), uvs.tobytes(), indices.tobytes(), tr_png]
+            bvs, padded, cur = [], [], 0
+            for piece in chunks:
+                bvs.append({"buffer": 0, "byteOffset": cur, "byteLength": len(piece)})
+                pad = (4 - len(piece) % 4) % 4
+                padded.append(piece + (b"\x00" * pad))
+                cur += len(piece) + pad
+            bin_blob = b"".join(padded)
+
+            gltf = {
+                "asset": {"version": "2.0"},
+                "extensionsUsed": ["KHR_materials_ior", "KHR_materials_transmission"],
+                "extensionsRequired": ["KHR_materials_ior", "KHR_materials_transmission"],
+                "scene": 0,
+                "scenes": [{"nodes": [0]}],
+                "nodes": [{"mesh": 0}],
+                "meshes": [{"primitives": [{"attributes": {"POSITION": 0, "NORMAL": 1, "TEXCOORD_0": 2}, "indices": 3, "material": 0}]}],
+                "images": [{"bufferView": 4, "mimeType": "image/png"}],
+                "textures": [{"source": 0}],
+                "materials": [{
+                    "pbrMetallicRoughness": {"baseColorFactor": [1.0, 1.0, 1.0, 1.0], "metallicFactor": 0.0, "roughnessFactor": 0.06},
+                    "extensions": {
+                        "KHR_materials_ior": {"ior": 1.52},
+                        "KHR_materials_transmission": {"transmissionFactor": 0.96, "transmissionTexture": {"index": 0}},
+                    },
+                }],
+                "bufferViews": bvs,
+                "accessors": [
+                    {"bufferView": 0, "componentType": 5126, "count": 4, "type": "VEC3"},
+                    {"bufferView": 1, "componentType": 5126, "count": 4, "type": "VEC3"},
+                    {"bufferView": 2, "componentType": 5126, "count": 4, "type": "VEC2"},
+                    {"bufferView": 3, "componentType": 5123, "count": 6, "type": "SCALAR"},
+                ],
+                "buffers": [{"byteLength": len(bin_blob)}],
+            }
+            jb = json.dumps(gltf).encode("utf-8")
+            jb += b" " * ((4 - len(jb) % 4) % 4)
+            glb_path = Path(tmp) / "glass_transmission.glb"
+            glb_path.write_bytes(
+                struct.pack("<4sII", b"glTF", 2, 12 + 8 + len(jb) + 8 + len(bin_blob))
+                + struct.pack("<II", len(jb), 0x4E4F534A) + jb
+                + struct.pack("<II", len(bin_blob), 0x004E4942) + bin_blob
+            )
+
+            parts = load_glb(glb_path, y_up_to_z_up=False)
+            glass_mesh, glass_mat = parts[0]
+            self.assertAlmostEqual(glass_mat.ior, 1.52, places=5)
+            self.assertAlmostEqual(glass_mat.transmission, 0.96, places=5)
+            self.assertIsNotNone(glass_mat.transmission_texture)
+
+            with Renderer(128, 128, shadow_size=256, samples=2) as renderer:
+                cam = Camera.look_at((0.0, -0.01, 3.2), (0.0, 0.0, 0.0), fov=45.0)
+                # Place a vivid crimson emissive backdrop behind the glass pane (z = -0.8) and keep front lighting dark:
+                # Left half (transmissive R=255) transmits the bright crimson backdrop; right half (opaque R=0) blocks it!
+                sc = Scene(
+                    sun=Sun(direction=(0.0, 0.0, 1.0), power=0.15, color=(1.0, 1.0, 1.0)),
+                    ambient=0.02, fog=0.0, horizon=(0.01, 0.01, 0.01), zenith=(0.01, 0.01, 0.01),
+                    pbr=True, fill_power=0.0,
+                )
+                sc.add(
+                    box(3.0, 3.0, 0.1),
+                    Material("#200000", roughness=0.5, emissive="#ff1410", emissive_strength=3.5),
+                    position=(0.0, 0.0, -0.9),
+                    casts_shadow=False,
+                )
+                sc.add(glass_mesh, glass_mat, position=(0.0, 0.0, 0.2))
+                img = renderer.render(sc, cam)
+                left_transmitted = img[64, 42]
+                right_opaque = img[64, 86]
+                self.assertGreater(int(left_transmitted[0]), int(left_transmitted[2]) + 110)
+                self.assertGreater(int(left_transmitted[0]), int(right_opaque[0]) + 100)
+
+                # Also verify high-IOR (2.42) vs unit-IOR (1.0) normal-incidence Fresnel specular reflection of an HDR emitter at +Z
+                hdr_z = np.zeros((32, 64, 3), dtype=np.float32)
+                hdr_z[:6, :] = [18.0, 18.0, 18.0]  # bright zenith cap around +Z
+                emap = EnvironmentMap.from_array(hdr_z)
+                dark_dielectric_10 = Material("#010101", roughness=0.05, metallic=0.0, ior=1.0)
+                dark_dielectric_24 = Material("#010101", roughness=0.05, metallic=0.0, ior=2.42)
+                sc_10 = Scene(sun=Sun(power=0.0), ambient=0.0, fog=0.0, pbr=True, fill_power=0.0, env_map=emap, env_background=False)
+                sc_10.add(glass_mesh, dark_dielectric_10)
+                sc_24 = Scene(sun=Sun(power=0.0), ambient=0.0, fog=0.0, pbr=True, fill_power=0.0, env_map=emap, env_background=False)
+                sc_24.add(glass_mesh, dark_dielectric_24)
+                px_10 = int(renderer.render(sc_10, cam)[64, 64].mean())
+                px_24 = int(renderer.render(sc_24, cam)[64, 64].mean())
+                self.assertGreater(px_24, px_10 + 70)
 
 
 if __name__ == "__main__":

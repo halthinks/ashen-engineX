@@ -663,5 +663,30 @@ class RendererAndPipelineHardeningTests(unittest.TestCase):
                     ss.prepare(work, None, [], empty_w, download=False)
 
 
+    def test_tangent_ior_and_transmission_redteam_validation(self):
+        p = np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], dtype=np.float32)
+        n = np.array([[0.0, 0.0, 1.0]] * 3, dtype=np.float32)
+        # Missing UVs rejected by compute_tangents()
+        with self.assertRaises(ValueError):
+            Mesh(p, n).compute_tangents()
+        # Invalid tangent shape, NaN, invalid handedness w=0.5, and zero-length xyz with w=1.0
+        with self.assertRaises(ValueError):
+            Mesh(p, n, tangents=np.ones((3, 3), dtype=np.float32))
+        with self.assertRaises(ValueError):
+            Mesh(p, n, tangents=np.array([[1.0, 0.0, 0.0, 0.5]] * 3, dtype=np.float32))
+        with self.assertRaises(ValueError):
+            Mesh(p, n, tangents=np.array([[0.0, 0.0, 0.0, 1.0]] * 3, dtype=np.float32))
+        with self.assertRaises(ValueError):
+            Mesh(p, n, tangents=np.array([[float("nan"), 0.0, 0.0, 1.0]] * 3, dtype=np.float32))
+
+        # Material IOR & transmission validation
+        for bad_ior in (True, -1.0, 0.5, 0.99, float("nan"), float("inf")):
+            with self.assertRaises(ValueError):
+                Material("#ffffff", ior=bad_ior)
+        for bad_tr in (True, -0.05, 1.05, float("nan")):
+            with self.assertRaises(ValueError):
+                Material("#ffffff", transmission=bad_tr)
+
+
 if __name__ == "__main__":
     unittest.main()
