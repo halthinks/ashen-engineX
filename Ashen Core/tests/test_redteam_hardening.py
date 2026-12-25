@@ -587,8 +587,6 @@ class RendererAndPipelineHardeningTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             work = Path(tmp) / "work"
             work.mkdir()
-            with patch.object(ss.sys, "platform", "linux"), patch.object(ss, "preflight", return_value={"platform": "linux"}, create=False):
-                pass
             with patch.object(ss.sys, "platform", "linux"), patch.object(ss, "preflight", return_value=({"platform": "linux"}, None)):
                 with self.assertRaises(ValueError):
                     ss.prepare(work, None, [], Path(tmp) / "missing_wheels", download=False)
