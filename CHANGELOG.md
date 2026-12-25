@@ -2,6 +2,27 @@
 
 All notable changes to **Ashen Engine X** (`halthinks/ashen-engineX`) are documented in this file.
 
+## v0.2.7 (2026-12-25)
+
+Universal cross-platform Apple Silicon / Intel macOS (`darwin` `CGL` OpenGL 4.1 Core, CPython `3.10`–`3.15+`), headless Linux (`EGL` / `X11` / `OSMesa`), and Windows (`WGL`) release of **Ashen Engine X** (`ashen-core 0.2.7`), adding ratified Khronos glTF 2.0 `KHR_materials_anisotropy` (asymmetric brushed-metal GGX NDF, height-correlated Smith visibility, and bent-normal IBL), `KHR_materials_dispersion` (Abbe-number Fraunhofer RGB chromatic prism glass refraction with per-wavelength Beer-Lambert absorption), Khronos ORM sampler packing preserving the strict 16-sampler OpenGL Core hardware ceiling (`0..15`), and the 4K ProRes 422 Brushed Anisotropy & Chromatic Dispersion showcase (`examples/anisotropy_dispersion_4k_prores.py`).
+
+### Highlights
+- **glTF 2.0 `KHR_materials_anisotropy` Brushed Metal Shading (`Material.anisotropy*`, `load_glb()`, `surface.frag`)**:
+  - Parses and fail-closed validates `anisotropyStrength` (`[0, 1]`), `anisotropyRotation` (counter-clockwise radians in tangent-bitangent space), and linear RGB `anisotropyTexture` (`.rg` direction in `[-1, 1]`, `.b` strength in `[0, 1]`, independent `TEXCOORD_0`/`TEXCOORD_1` and `KHR_texture_transform`), registering `"KHR_materials_anisotropy"` in `SUPPORTED_GLTF_EXTENSIONS`.
+  - Evaluates ratified Khronos `D_GGX_anisotropic` and height-correlated `V_GGX_anisotropic` (`alpha_t = mix(alpha, 1.0, strength^2)`, `alpha_b = alpha`) across sun, fill, and `KHR_lights_punctual` directional/point/spot lights plus bent-normal reflection vectors across HDR equirectangular and procedural studio IBL, with MikkTSpace `TANGENT`, screen-space cotangent, and azimuthal geometric tangent fallbacks.
+- **glTF 2.0 `KHR_materials_dispersion` Abbe Chromatic Prism Glass (`Material.dispersion`, `Material.dispersive_iors()`, `load_glb()`, `surface.frag`)**:
+  - Parses and fail-closed validates `dispersion` (`20 / V_d >= 0.0`), computes Fraunhofer RGB indices of refraction `iors = max((ior - halfSpread, ior, ior + halfSpread), 1.0)` with `halfSpread = (ior - 1.0) * 0.025 * dispersion`, and traces per-wavelength Snell refraction across `scene_grab_map`, HDR `env_map`, studio IBL, and per-channel `KHR_materials_volume` Beer-Lambert slab absorption.
+- **16-Sampler OpenGL Core Ceiling (`0..15`) via Khronos ORM Packing**:
+  - Packs `(occlusionTexture.r, metallicRoughnessTexture.g, metallicRoughnessTexture.b)` onto unit `4` (`get_packed_orm_texture`, zero-copy for shared glTF ORM textures) so `anisotropy_map` occupies dedicated RGB8 unit `7` while keeping total fragment samplers strictly at **`16` (`0..15`)** (`GL_MAX_TEXTURE_IMAGE_UNITS == 16` on Apple macOS OpenGL 4.1 Core) with `17` independent per-slot UV transforms (`uv_mat[17]`).
+- **Verification**:
+  - **78/78 passing tests** (`69` unit/PBR/loader/red-team tests, `3` ordered-pass tests, `6` manifest integrity tests) and all 7/7 `scripts/verify_release.sh` stages passing.
+### Release Artifact SHA-256 Digests (`v0.2.7`)
+- `Ashen Core/SOURCE.sha256` (`97` verified source files): `0d8f4cb9685e3c46dfd5f34d5036bd7cecf8e22a94c7692ff8902764946106b6`
+- `Ashen-Core-X-0.2.7.zip` (`2,780,589` B): `c6ce2f63afa66b32373ae8f207254a8b15623a975db1adfd2036921efc74a826`
+- `ashen_core-0.2.7-py3-none-any.whl` (`1,410,330` B): `e538335ce434ffed4cd776fb84d2b454cee82285de2605471a915c2686e9f0b2`
+- `ashen_core-0.2.7.tar.gz` (`2,763,406` B): `d819e46e0a8f322df3a2d8472a5a71118b9a070baae7281b4eb9611ab6ac4346`
+- `SHA256SUMS.txt` (`279` B): `8ab84821b33bbad8fa5f47da607fdc20a365a9a117eee8b9b502f5567ae0de7c`
+
 ## v0.2.6 (2026-12-25)
 
 Universal cross-platform Apple Silicon / Intel macOS (`darwin` `CGL` OpenGL 4.1 Core, CPython `3.10`–`3.15+`), headless Linux (`EGL` / `X11` / `OSMesa`), and Windows (`WGL`) release of **Ashen Engine X** (`ashen-core 0.2.6`), adding ratified Khronos glTF 2.0 `KHR_materials_volume` (Beer-Lambert volumetric glass absorption), `KHR_materials_iridescence` (Belcour & Barla thin-film Airy interference), `KHR_materials_unlit`, and the 4K ProRes 422 Velvet, Volume Crystal, Iridescence & Clearcoat Metal showcase (`examples/velvet_volume_iridescence_4k_prores.py`) within OpenGL 3.3 / 4.1 Core's 16-sampler hardware ceiling.
