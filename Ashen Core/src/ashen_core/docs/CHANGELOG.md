@@ -1,3 +1,10 @@
+# Ashen Core 0.2.4 (ashen-engineX)
+
+glTF 2.0 `TANGENT` (`VEC4`) MikkTSpace normal mapping, `KHR_materials_ior`, and `KHR_materials_transmission` dielectric glass refraction release built on Ashen Core 0.2.3:
+
+- **glTF 2.0 `TANGENT` (`VEC4`) Attribute & MikkTSpace Normal Mapping (`Mesh.tangents`, `Mesh.compute_tangents`, `surface.vert`, `surface.frag`)**: Parses `TANGENT` (`VEC4` `FLOAT` `(tx, ty, tz, w)`) in `load_glb()`, preserves handedness `w` across negative-determinant mirrored node/instance transforms, orthonormalizes MikkTSpace TBN frames with inverse `KHR_texture_transform` 2×2 UV rotation on both `normalTexture` and `clearcoatNormalTexture` (with automatic screen-space cotangent fallback when `TANGENT` is absent or `TEXCOORD_1` is selected), and adds `Mesh.compute_tangents()` smooth-welded UV tangent generation.
+- **glTF 2.0 `KHR_materials_ior` & `KHR_materials_transmission` Dielectric Glass Shading (`Material.ior`, `Material.transmission`, `Material.transmission_texture`)**: Ratified Khronos `ior` validation (`ior >= 1.0` with `F0 = ((ior - 1)/(ior + 1))^2`, plus `ior == 0.0` infinite-IOR `F = 1.0` compatibility mode), `.r`-channel `transmissionTexture` (`KHR_texture_transform` + `TEXCOORD_0`/`TEXCOORD_1`), energy-conserving `(1 - F) * (1 - metallic) * transmission` BTDF with closed-form inverse-ACES mipmapped opaque-scene refraction grab buffer (`scene_grab_map`) + Snell's-law `camera_matrix` ray deflection + HDR IBL fallback, and `"KHR_materials_ior"` / `"KHR_materials_transmission"` support in `SUPPORTED_GLTF_EXTENSIONS`.
+
 # Ashen Core 0.2.3 (ashen-engineX)
 
 glTF 2.0 punctual directional, point, and spot lighting release built on Ashen Core 0.2.2:

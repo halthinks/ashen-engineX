@@ -2,6 +2,22 @@
 
 All notable changes to **Ashen Engine X** (`halthinks/ashen-engineX`) are documented in this file.
 
+## v0.2.4 (2026-12-25)
+
+Cross-platform headless Linux OpenGL 3.3 Core (`EGL` / `X11` / `OSMesa`) and Windows `WGL` release of **Ashen Engine X** (`ashen-core 0.2.4`), adding Khronos glTF 2.0 `TANGENT` (`VEC4`) MikkTSpace normal mapping, `KHR_materials_ior`, `KHR_materials_transmission` screen-space & HDR IBL dielectric glass refraction, and the 4K HDR clearcoat + transmission ProRes 422 showcase script (`examples/hdr_clearcoat_4k_prores.py`).
+
+### Highlights
+- **glTF 2.0 `TANGENT` (`VEC4`) MikkTSpace Normal Mapping (`Mesh.tangents`, `Mesh.compute_tangents`)**:
+  - Parses `TANGENT` (`VEC4` `FLOAT` `(tx, ty, tz, w)`) in `load_glb()`, transforms tangent vectors through node and instance linear matrices while flipping handedness `w` under negative-determinant mirrored scales (`det < 0`), and provides `Mesh.compute_tangents()` for procedural/OBJ meshes with `TEXCOORD_0` UVs.
+  - Orthonormalizes per-fragment MikkTSpace TBN frames (`B = cross(N, T) * w`) with exact inverse 2×2 `KHR_texture_transform` rotation on both `normalTexture` and `clearcoatNormalTexture`, falling back seamlessly to screen-space cotangent frames when vertex tangents are omitted or `TEXCOORD_1` is selected.
+- **glTF 2.0 `KHR_materials_ior` & `KHR_materials_transmission` Dielectric Glass (`Material.ior`, `Material.transmission`, `Material.transmission_texture`)**:
+  - Implements ratified Khronos `KHR_materials_ior` (`ior >= 1.0` with `F0 = ((ior - 1)/(ior + 1))^2`, default `1.5` -> `0.04`, plus `ior == 0.0` infinite-IOR `F = 1.0` compatibility mode) and `KHR_materials_transmission` (`transmissionFactor` in `[0, 1]`, `.r`-channel `transmissionTexture` with `KHR_texture_transform` and `TEXCOORD_0`/`TEXCOORD_1` routing), adding both extensions to `SUPPORTED_GLTF_EXTENSIONS`.
+  - Resolves the MSAA/single-sample opaque pass + skybox into a mipmapped `scene_grab_map` texture before back-to-front transparent/transmissive draws, projecting 3D Snell's-law refracted rays (`refract(-V, N, 1.0 / ior)`) through `camera_matrix` with roughness-driven mip LOD blur and closed-form inverse-ACES linear recovery so transmissive glass refracts 3D objects behind it with full Fresnel `(1 - F)` energy conservation.
+- **4K HDR Clearcoat, Transmission & Punctual-Light ProRes 422 Showcase (`examples/hdr_clearcoat_4k_prores.py`)**:
+  - Procedural Radiance HDR studio + embedded glTF 2.0 `TANGENT`, `KHR_materials_clearcoat`, `KHR_materials_ior`, `KHR_materials_transmission`, and `KHR_lights_punctual` showcase rendering direct zero-PNG 10-bit 4:2:2 Apple ProRes 422 `.mov` and BT.709 H.264 `.mp4` at 4K UHD (`3840×2160`).
+- **Verification & Security Hardening**:
+  - **66/66 passing tests** (`57` unit/PBR/loader/red-team tests, `3` ordered-pass tests, `6` manifest integrity tests) verified via `scripts/verify_release.sh`.
+
 ## v0.2.3 (2026-12-25)
 
 Cross-platform headless Linux OpenGL 3.3 Core (`EGL` / `X11` / `OSMesa`) and Windows `WGL` release of **Ashen Engine X** (`ashen-core 0.2.3`), adding full Khronos glTF 2.0 `KHR_lights_punctual` directional, point, and spot lighting across `Scene`, `load_glb()`, and `surface.frag`.
