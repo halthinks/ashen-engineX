@@ -1,20 +1,22 @@
-# Modified in 2026 by halthinks (ashen-engineX 0.2.0) from Ashen Core 0.1.0rc6:
-# added headless Linux EGL/X11/OSMesa context selection, device_index, PBR/clearcoat/emissive/texture bindings, and matrix/lifecycle hardening.
+# Modified in 2026 by halthinks (ashen-engineX 0.2.1) from Ashen Core 0.1.0rc6:
+# added headless Linux EGL/X11/OSMesa context selection, device_index, PBR/texture/UVTransform/EnvironmentMap bindings, and matrix/lifecycle hardening.
 """Offscreen OpenGL pipeline. All targets belong to one Renderer."""
 from contextlib import ExitStack
 from importlib.resources import files
 from itertools import product
+import math
 import os
 import sys
 
 import moderngl as gl
 import numpy as np
 
-from .scene import Camera, Scene, TextureMap, unit, vector, view_matrix
+from .scene import Camera, EnvironmentMap, Scene, TextureMap, unit, vector, view_matrix
 
 _VALID_BACKENDS = frozenset({"auto", "default", "egl", "x11", "osmesa", "wgl", "cgl", "headless"})
 _VERTEX_FORMAT = "3f 3f 2f 3f 3f 1f 1f 3f"
 _VERTEX_ATTRS = ("point", "normal", "uv", "pigment", "finish", "mirror", "coat", "glow")
+_IDENTITY_UV_PACKED = (1.0, 0.0, 0.0, 1.0, 0.0, 0.0)
 
 
 def _is_strict_pos_int(x) -> bool:
@@ -60,9 +62,6 @@ def _create_context(require=330, backend=None, device_index=None):
     if not sys.platform.startswith("linux"):
         return _try("default")
 
-    # On Linux, prefer headless EGL first (works on Colab NVIDIA GPUs and headless
-    # cloud/workstation servers without an X11 display), then X11/GLX if DISPLAY is
-    # present, and finally OSMesa software fallback.
     candidates = ["egl"]
     if os.environ.get("DISPLAY"):
         candidates.append("x11")
@@ -134,6 +133,20 @@ def _geometry_batches(scene):
         mode_id = _ALPHA_MODE_IDS[mat.alpha_mode]
         eff_alpha = 1.0 if mode_id == 0 else float(mat.alpha)
         eff_cutoff = float(mat.alpha_cutoff) if mode_id == 1 else 0.0
+        eff_uvs = mat.effective_uv_transforms()
+        packed_uvs = tuple(
+            u.packed() if t is not None else _IDENTITY_UV_PACKED
+            for u, t in zip(
+                eff_uvs,
+                (
+                    mat.base_texture,
+                    mat.metallic_roughness_texture,
+                    mat.normal_texture,
+                    mat.emissive_texture,
+                    mat.occlusion_texture,
+                ),
+            )
+        )
         tex_key = (
             mat.base_texture,
             mat.metallic_roughness_texture,
@@ -145,6 +158,7 @@ def _geometry_batches(scene):
             mode_id,
             eff_alpha,
             eff_cutoff,
+            packed_uvs,
         )
         if mode_id == 2:
             centroid = pos.mean(axis=0).astype('f8')
@@ -161,6 +175,7 @@ def _geometry_batches(scene):
         if item.casts_shadow:
             pos_f4 = pos.astype('f4')
             uv_f4 = uvs.astype('f4')
+            base_packed = packed_uvs[0]
             if mode_id == 0:
                 solid_casters.append(np.column_stack((pos_f4, uv_f4)))
                 caster_positions.append(pos_f4)
@@ -170,16 +185,15 @@ def _geometry_batches(scene):
                         solid_casters.append(np.column_stack((pos_f4, uv_f4)))
                         caster_positions.append(pos_f4)
                 elif eff_alpha > 0.0:
-                    masked_casters.append((np.column_stack((pos_f4, uv_f4)), mat.base_texture, eff_alpha, eff_cutoff))
+                    masked_casters.append((np.column_stack((pos_f4, uv_f4)), mat.base_texture, eff_alpha, eff_cutoff, base_packed))
                     caster_positions.append(pos_f4)
             else:
-                # BLEND casters only cast shadow where effective alpha >= 0.75 so translucent glass transmits light
                 if mat.base_texture is None:
                     if eff_alpha >= 0.75:
                         solid_casters.append(np.column_stack((pos_f4, uv_f4)))
                         caster_positions.append(pos_f4)
                 elif eff_alpha > 0.0:
-                    masked_casters.append((np.column_stack((pos_f4, uv_f4)), mat.base_texture, eff_alpha, 0.75))
+                    masked_casters.append((np.column_stack((pos_f4, uv_f4)), mat.base_texture, eff_alpha, 0.75, base_packed))
                     caster_positions.append(pos_f4)
 
     if current_chunks:
@@ -249,7 +263,6 @@ class Renderer:
             self.shadow.compare_func = ''
             self.shadow.filter = gl.NEAREST, gl.NEAREST
             self.shadow.repeat_x = self.shadow.repeat_y = False
-            # Per-texel geometric slope of the triangle that won the depth test.
             self.caster_slope = self._keep(ctx.texture((shadow_size, shadow_size), 2, dtype="f2"))
             self.caster_slope.filter = gl.NEAREST, gl.NEAREST
             self.shadow_target = self._keep(ctx.framebuffer([self.caster_slope], self.shadow))
@@ -287,6 +300,15 @@ class Renderer:
             raise RuntimeError("Renderer is closed")
         if not np.isfinite([scene.ambient, scene.fog, scene.exposure, scene.fill_power]).all() or min(scene.ambient, scene.fog, scene.fill_power) < 0 or scene.exposure <= 0:
             raise ValueError("ambient, fog, fill_power must be finite and nonnegative, and exposure must be positive")
+        if scene.env_map is not None and not isinstance(scene.env_map, EnvironmentMap):
+            raise TypeError("scene.env_map must be an EnvironmentMap or None")
+        if isinstance(scene.env_intensity, bool) or not isinstance(scene.env_intensity, (int, float)) or not math.isfinite(float(scene.env_intensity)) or float(scene.env_intensity) < 0.0:
+            raise ValueError("scene.env_intensity must be finite and nonnegative")
+        if isinstance(scene.env_rotation, bool) or not isinstance(scene.env_rotation, (int, float)) or not math.isfinite(float(scene.env_rotation)):
+            raise ValueError("scene.env_rotation must be finite")
+        if not isinstance(scene.env_background, bool):
+            raise ValueError("scene.env_background must be a bool")
+
         horizon, zenith = vector(scene.horizon, "horizon"), vector(scene.zenith, "zenith")
         fill_color = vector(scene.fill_color, "fill_color")
         if (horizon < 0).any() or (zenith < 0).any() or (fill_color < 0).any():
@@ -322,6 +344,27 @@ class Renderer:
                 uploaded_textures[tmap] = gtex
                 return gtex
 
+            env_gl_tex = self.white_texture
+            env_max_mip = 0.0
+            has_env = 0
+            if scene.env_map is not None:
+                emap = scene.env_map
+                if max(emap.width, emap.height) > max_tex:
+                    raise ValueError(f"EnvironmentMap ({emap.width}x{emap.height}) exceeds GL_MAX_TEXTURE_SIZE ({max_tex})")
+                env_gl_tex = own(ctx.texture((emap.width, emap.height), 4, emap.to_rgba16f_bytes(), dtype="f2"))
+                env_gl_tex.repeat_x = True
+                env_gl_tex.repeat_y = False
+                if emap.width > 1 or emap.height > 1:
+                    env_gl_tex.build_mipmaps()
+                    env_gl_tex.filter = (gl.LINEAR_MIPMAP_LINEAR, gl.LINEAR)
+                    env_max_mip = float(int(math.floor(math.log2(max(emap.width, emap.height)))))
+                else:
+                    env_gl_tex.filter = (gl.LINEAR, gl.LINEAR)
+                has_env = 1
+            env_rot_rad = math.radians(float(scene.env_rotation))
+            env_intensity = float(scene.env_intensity)
+            use_env_sky = int(has_env == 1 and bool(scene.env_background))
+
             self.shadow_target.use()
             self.shadow_target.clear(depth=1)
             ctx.enable_only(gl.DEPTH_TEST)
@@ -336,7 +379,7 @@ class Renderer:
                     buf = own(ctx.buffer(solid_casters.tobytes()))
                     depth_vao = own(ctx.vertex_array(self.depth, [(buf, "3f 2f", "point", "uv")]))
                     depth_vao.render()
-                for m_verts, m_tex, m_alpha, m_cutoff in masked_casters:
+                for m_verts, m_tex, m_alpha, m_cutoff, m_uv_packed in masked_casters:
                     get_gl_texture(m_tex).use(3)
                     if "mask_mode" in self.depth:
                         self.depth["mask_mode"].value = 1
@@ -346,6 +389,10 @@ class Renderer:
                         self.depth["base_alpha"].value = m_alpha
                     if "alpha_cutoff" in self.depth:
                         self.depth["alpha_cutoff"].value = m_cutoff
+                    if "base_uv_mat" in self.depth:
+                        self.depth["base_uv_mat"].value = m_uv_packed[:4]
+                    if "base_uv_off" in self.depth:
+                        self.depth["base_uv_off"].value = m_uv_packed[4:]
                     mbuf = own(ctx.buffer(m_verts.tobytes()))
                     mvao = own(ctx.vertex_array(self.depth, [(mbuf, "3f 2f", "point", "uv")]))
                     mvao.render()
@@ -353,7 +400,7 @@ class Renderer:
             program = self.surface
 
             def _bind_state(tex_key):
-                base_tm, mr_tm, norm_tm, em_tm, occ_tm, norm_scale, occ_strength, mode_id, eff_alpha, eff_cutoff = tex_key
+                base_tm, mr_tm, norm_tm, em_tm, occ_tm, norm_scale, occ_strength, mode_id, eff_alpha, eff_cutoff, packed_uvs = tex_key
                 gl_texs = (
                     get_gl_texture(base_tm),
                     get_gl_texture(mr_tm),
@@ -368,7 +415,9 @@ class Renderer:
                     int(em_tm is not None),
                 )
                 has_occ = int(occ_tm is not None)
-                return gl_texs, flags, has_occ, norm_scale, occ_strength, mode_id, eff_alpha, eff_cutoff
+                uv_mats = [p[:4] for p in packed_uvs]
+                uv_offs = [p[4:] for p in packed_uvs]
+                return gl_texs, flags, has_occ, norm_scale, occ_strength, mode_id, eff_alpha, eff_cutoff, uv_mats, uv_offs
 
             opaque_calls = []
             for vertices, tex_key in opaque_batches:
@@ -394,7 +443,9 @@ class Renderer:
                                 ("pbr_enabled", bool(scene.pbr)), ("exposure", float(scene.exposure)),
                                 ("fill_power", float(scene.fill_power)),
                                 ("base_color_map", 3), ("metallic_roughness_map", 4),
-                                ("normal_map", 5), ("emissive_map", 6), ("occlusion_map", 7)):
+                                ("normal_map", 5), ("emissive_map", 6), ("occlusion_map", 7),
+                                ("env_map", 8), ("has_env_map", has_env), ("env_background_on", use_env_sky),
+                                ("env_intensity", env_intensity), ("env_rot_rad", env_rot_rad), ("env_max_mip", env_max_mip)):
                 if name in program:
                     program[name].value = value
             self.shadow.use(0)
@@ -405,8 +456,9 @@ class Renderer:
             self.white_texture.use(5)
             self.white_texture.use(6)
             self.white_texture.use(7)
+            env_gl_tex.use(8)
 
-            def _apply_call_uniforms(gl_texs, flags, has_occ, norm_scale, occ_strength, mode_id, eff_alpha, eff_cutoff):
+            def _apply_call_uniforms(gl_texs, flags, has_occ, norm_scale, occ_strength, mode_id, eff_alpha, eff_cutoff, uv_mats, uv_offs):
                 gl_texs[0].use(3)
                 gl_texs[1].use(4)
                 gl_texs[2].use(5)
@@ -426,6 +478,10 @@ class Renderer:
                     program["base_alpha"].value = eff_alpha
                 if "alpha_cutoff" in program:
                     program["alpha_cutoff"].value = eff_cutoff
+                if "uv_mat" in program:
+                    program["uv_mat"].value = uv_mats
+                if "uv_off" in program:
+                    program["uv_off"].value = uv_offs
 
             def draw_view(target, matrix, eye, mirrored):
                 if not np.isfinite(matrix).all():
@@ -444,6 +500,16 @@ class Renderer:
                 _matrix(self.sky, "inverse_camera", inv_camera)
                 for name, value in (("eye", eye), ("light_dir", direction), ("zenith", zenith), ("horizon", horizon)):
                     self.sky[name].value = tuple(value)
+                for name, value in (
+                    ("env_map", 8),
+                    ("use_env_sky", use_env_sky),
+                    ("env_intensity", env_intensity),
+                    ("env_rot_rad", env_rot_rad),
+                    ("exposure", float(scene.exposure)),
+                    ("pbr_enabled", bool(scene.pbr)),
+                ):
+                    if name in self.sky:
+                        self.sky[name].value = value
                 self.background.render(vertices=3)
                 if opaque_calls or prepared_blends:
                     ctx.enable(gl.DEPTH_TEST)

@@ -1,5 +1,5 @@
-# Added in 2026 by halthinks (ashen-engineX 0.2.0): hardened OBJ, STL, and binary glTF 2.0 (GLB) 3D mesh & embedded texture loaders.
-"""Native 3D mesh loaders for Ashen Core (OBJ, STL, GLB)."""
+# Added in 2026 by halthinks (ashen-engineX 0.2.1): hardened OBJ, STL, binary glTF 2.0 (GLB + KHR_texture_transform), and HDR (.hdr / .exr) loaders.
+"""Native 3D mesh and HDR environment map loaders for Ashen Core (OBJ, STL, GLB, HDR, EXR)."""
 from __future__ import annotations
 
 import base64
@@ -8,21 +8,40 @@ import io
 import json
 import math
 from pathlib import Path
+import re
 import struct
+import zlib
 
 import numpy as np
 from PIL import Image, UnidentifiedImageError
 
-from .scene import MAX_TEXTURE_DIMENSION, Material, Mesh, TextureMap
+from .scene import (
+    MAX_ENV_RADIANCE,
+    MAX_TEXTURE_DIMENSION,
+    EnvironmentMap,
+    Material,
+    Mesh,
+    TextureMap,
+    UVTransform,
+)
 
 MAX_ASSET_FILE_BYTES = 256 * 1024 * 1024  # 256 MiB
 MAX_DATA_URI_CHARS = 64 * 1024 * 1024     # 64 MiB
+MAX_HDR_HEADER_BYTES = 64 * 1024          # 64 KiB
+MAX_EXR_ATTR_NAME_BYTES = 256
+MAX_EXR_ATTRIBUTES = 256
 MAX_OBJ_LINES = 5_000_000
 MAX_MESH_VERTICES = 10_000_000
 MAX_GLTF_ACCESSOR_ELEMENTS = 10_000_000
 MAX_GLTF_DEPTH = 64
 MAX_GLTF_VISITS = 100_000
 _ALLOWED_GLTF_IMAGE_FORMATS = frozenset({"PNG", "JPEG", "WEBP", "BMP", "TGA"})
+
+_EXR_MAGIC = 20000630
+_EXR_UNSUPPORTED_FLAGS = 0x200 | 0x800 | 0x1000  # tiled | deep | multipart
+_EXR_PIXEL_BYTES = {0: 4, 1: 2, 2: 4}
+_EXR_PIXEL_DTYPE = {0: np.dtype("<u4"), 1: np.dtype("<f2"), 2: np.dtype("<f4")}
+_HDR_RES_RE = re.compile(r"^([+-][XY])\s+(\d+)\s+([+-][XY])\s+(\d+)$")
 
 
 def _read_bounded_bytes(path: str | Path, max_bytes: int = MAX_ASSET_FILE_BYTES) -> bytes:
@@ -46,6 +65,352 @@ def _rgb_float_to_hex(rgb) -> str:
             raise ValueError("Material color channel must be finite")
         vals.append(int(round(max(0.0, min(1.0, fc)) * 255.0)))
     return f"#{vals[0]:02x}{vals[1]:02x}{vals[2]:02x}"
+
+
+def load_hdr(path: str | Path) -> EnvironmentMap:
+    """Load a Radiance RGBE (.hdr / .pic) equirectangular environment map into an EnvironmentMap."""
+    data = _read_bounded_bytes(path)
+    if len(data) < 16:
+        raise ValueError(f"Truncated Radiance HDR file: {path}")
+
+    search_limit = min(len(data), MAX_HDR_HEADER_BYTES)
+    head_window = data[:search_limit]
+    sep_nn = head_window.find(b"\n\n")
+    sep_rn = head_window.find(b"\r\n\r\n")
+    if sep_nn == -1 and sep_rn == -1:
+        raise ValueError(f"Radiance HDR missing blank header terminator within {MAX_HDR_HEADER_BYTES} bytes: {path}")
+    if sep_nn != -1 and (sep_rn == -1 or sep_nn < sep_rn):
+        hdr_end = sep_nn
+        pos = sep_nn + 2
+    else:
+        hdr_end = sep_rn
+        pos = sep_rn + 4
+
+    header_text = data[:hdr_end].decode("ascii", errors="replace")
+    header_lines = [ln.strip() for ln in header_text.splitlines() if ln.strip()]
+    if not header_lines:
+        raise ValueError(f"Empty Radiance HDR header: {path}")
+
+    has_magic = header_lines[0].startswith("#?RADIANCE") or header_lines[0].startswith("#?RGBE") or header_lines[0].startswith("#?")
+    fmt = None
+    for ln in header_lines:
+        if ln.startswith("FORMAT="):
+            fmt = ln.split("=", 1)[1].strip()
+    if fmt is not None and fmt != "32-bit_rle_rgbe":
+        raise ValueError(f"Unsupported Radiance HDR FORMAT={fmt!r}; expected '32-bit_rle_rgbe'")
+    if not has_magic and fmt != "32-bit_rle_rgbe":
+        raise ValueError(f"Not a valid Radiance RGBE (.hdr) file: {path}")
+
+    res_nl = data.find(b"\n", pos, min(len(data), pos + 256))
+    if res_nl == -1:
+        raise ValueError("Radiance HDR missing resolution line")
+    res_line = data[pos:res_nl].decode("ascii", errors="replace").strip()
+    pos = res_nl + 1
+
+    m = _HDR_RES_RE.match(res_line)
+    if not m:
+        raise ValueError(f"Invalid Radiance HDR resolution line: {res_line!r}")
+    ax0, n0_s, ax1, n1_s = m.groups()
+    if ax0[1] == ax1[1]:
+        raise ValueError(f"Radiance HDR resolution axes must differ: {res_line!r}")
+    n0, n1 = int(n0_s), int(n1_s)
+    # n0 is the number of scanlines (major axis), n1 is pixels per scanline (minor axis)
+    if not (1 <= n0 <= MAX_TEXTURE_DIMENSION and 1 <= n1 <= MAX_TEXTURE_DIMENSION):
+        raise ValueError(f"HDR dimensions {n1}x{n0} exceed supported range 1..{MAX_TEXTURE_DIMENSION}")
+
+    scan_rgbe = np.empty((n0, n1, 4), dtype=np.uint8)
+    for row in range(n0):
+        if pos + 4 > len(data):
+            raise ValueError(f"Truncated HDR scanline {row}/{n0}")
+        b0, b1, b2, b3 = data[pos], data[pos + 1], data[pos + 2], data[pos + 3]
+        if 8 <= n1 <= 0x7FFF and b0 == 2 and b1 == 2 and (b2 & 0x80) == 0:
+            scan_w = (b2 << 8) | b3
+            if scan_w != n1:
+                raise ValueError(f"HDR RLE scanline width mismatch ({scan_w} != {n1})")
+            pos += 4
+            for ch in range(4):
+                col = 0
+                while col < n1:
+                    if pos >= len(data):
+                        raise ValueError("Truncated HDR RLE stream")
+                    code = data[pos]
+                    pos += 1
+                    if code == 0:
+                        raise ValueError("Invalid zero run length in HDR RLE stream")
+                    if code > 128:
+                        count = code - 128
+                        if pos >= len(data) or col + count > n1:
+                            raise ValueError("HDR RLE run overflows scanline bounds")
+                        scan_rgbe[row, col:col + count, ch] = data[pos]
+                        pos += 1
+                        col += count
+                    else:
+                        count = code
+                        if pos + count > len(data) or col + count > n1:
+                            raise ValueError("HDR RLE literal span overflows scanline bounds")
+                        scan_rgbe[row, col:col + count, ch] = np.frombuffer(
+                            data, dtype=np.uint8, count=count, offset=pos
+                        )
+                        pos += count
+                        col += count
+        else:
+            if b0 == 1 and b1 == 1 and b2 == 1:
+                raise ValueError("Legacy 1,1,1 Radiance RLE format is not supported")
+            need = n1 * 4
+            if pos + need > len(data):
+                raise ValueError(f"Truncated uncompressed HDR scanline {row}/{n0}")
+            scan_rgbe[row] = np.frombuffer(data, dtype=np.uint8, count=need, offset=pos).reshape(n1, 4)
+            pos += need
+
+    if ax0[1] == "X":
+        # Transpose X-major to Y-major (top-down, left-to-right)
+        scan_rgbe = np.transpose(scan_rgbe, (1, 0, 2))
+        y_sign, x_sign = ax1[0], ax0[0]
+    else:
+        y_sign, x_sign = ax0[0], ax1[0]
+
+    if y_sign == "+":
+        scan_rgbe = scan_rgbe[::-1]
+    if x_sign == "-":
+        scan_rgbe = scan_rgbe[:, ::-1]
+
+    exp = scan_rgbe[:, :, 3].astype(np.int32)
+    safe_exp = np.where(exp > 0, exp - 136, 0)
+    scale = np.where(exp > 0, np.ldexp(1.0, safe_exp), 0.0)
+    rgb64 = scan_rgbe[:, :, :3].astype(np.float64) * scale[:, :, None]
+    rgb32 = np.clip(rgb64, 0.0, MAX_ENV_RADIANCE).astype(np.float32)
+    return EnvironmentMap.from_array(rgb32)
+
+
+def _read_exr_cstring(buf: bytes, pos: int, max_len: int = MAX_EXR_ATTR_NAME_BYTES) -> tuple[str, int]:
+    end = buf.find(0, pos, min(len(buf), pos + max_len + 1))
+    if end == -1:
+        raise ValueError("Untruncated or oversized string in OpenEXR header")
+    return buf[pos:end].decode("ascii", errors="strict"), end + 1
+
+
+def _exr_rle_decompress(chunk: bytes, expected_len: int) -> bytes:
+    out = bytearray()
+    pos = 0
+    n = len(chunk)
+    while pos < n:
+        count = struct.unpack_from("<b", chunk, pos)[0]
+        pos += 1
+        if count < 0:
+            lit = -count
+            if pos + lit > n or len(out) + lit > expected_len:
+                raise ValueError("OpenEXR RLE literal span exceeds block bounds")
+            out.extend(chunk[pos:pos + lit])
+            pos += lit
+        else:
+            rep = count + 1
+            if pos >= n or len(out) + rep > expected_len:
+                raise ValueError("OpenEXR RLE run exceeds block bounds")
+            out.extend(bytes([chunk[pos]]) * rep)
+            pos += 1
+    if len(out) != expected_len:
+        raise ValueError(f"OpenEXR RLE decoded length {len(out)} != expected {expected_len}")
+    return bytes(out)
+
+
+def _exr_unpredict_and_reorder(decomp: bytes) -> bytes:
+    t = np.frombuffer(decomp, dtype=np.uint8)
+    if len(t) == 0:
+        return b""
+    if len(t) > 1:
+        deltas = t[1:].astype(np.int32) - 128
+        pred = np.empty_like(t)
+        pred[0] = t[0]
+        pred[1:] = ((int(t[0]) + np.cumsum(deltas)) & 0xFF).astype(np.uint8)
+    else:
+        pred = t.copy()
+    half = (len(pred) + 1) // 2
+    out = np.empty_like(pred)
+    out[0::2] = pred[:half]
+    out[1::2] = pred[half:]
+    return out.tobytes()
+
+
+def load_exr(path: str | Path) -> EnvironmentMap:
+    """Load a single-part scanline OpenEXR v2 (.exr) HDR image (NO/RLE/ZIPS/ZIP, HALF/FLOAT/UINT) into an EnvironmentMap."""
+    data = _read_bounded_bytes(path)
+    if len(data) < 32:
+        raise ValueError(f"Truncated OpenEXR file: {path}")
+    magic, ver_flags = struct.unpack_from("<II", data, 0)
+    if magic != _EXR_MAGIC:
+        raise ValueError(f"Not a valid OpenEXR (.exr) file: {path}")
+    if (ver_flags & 0xFF) != 2:
+        raise ValueError(f"Unsupported OpenEXR version {ver_flags & 0xFF}; expected 2")
+    if ver_flags & _EXR_UNSUPPORTED_FLAGS:
+        raise ValueError("Only single-part scanline OpenEXR v2 files are supported (tiled/deep/multipart rejected)")
+
+    pos = 8
+    channels: list[tuple[str, int]] | None = None
+    compression: int | None = None
+    data_window: tuple[int, int, int, int] | None = None
+    attr_count = 0
+
+    while True:
+        if pos >= len(data):
+            raise ValueError("Truncated OpenEXR attribute table")
+        if data[pos] == 0:
+            pos += 1
+            break
+        attr_count += 1
+        if attr_count > MAX_EXR_ATTRIBUTES:
+            raise ValueError(f"OpenEXR attribute count exceeds limit {MAX_EXR_ATTRIBUTES}")
+        attr_name, pos = _read_exr_cstring(data, pos)
+        attr_type, pos = _read_exr_cstring(data, pos)
+        if pos + 4 > len(data):
+            raise ValueError(f"Truncated OpenEXR attribute size for {attr_name!r}")
+        attr_size = struct.unpack_from("<i", data, pos)[0]
+        pos += 4
+        if attr_size < 0 or pos + attr_size > len(data):
+            raise ValueError(f"Invalid OpenEXR attribute size {attr_size} for {attr_name!r}")
+        payload = data[pos:pos + attr_size]
+        pos += attr_size
+
+        if attr_name == "channels":
+            if attr_type != "chlist" or attr_size < 1:
+                raise ValueError("Invalid OpenEXR channels attribute")
+            ch_list: list[tuple[str, int]] = []
+            cpos = 0
+            while cpos < len(payload):
+                if payload[cpos] == 0:
+                    cpos += 1
+                    break
+                ch_name, cpos = _read_exr_cstring(payload, cpos)
+                if cpos + 16 > len(payload):
+                    raise ValueError("Truncated OpenEXR channel descriptor")
+                pix_type, _plinear, x_samp, y_samp = struct.unpack_from("<iB3xii", payload, cpos)
+                cpos += 16
+                if pix_type not in _EXR_PIXEL_BYTES:
+                    raise ValueError(f"Unsupported OpenEXR channel pixelType {pix_type}")
+                if x_samp != 1 or y_samp != 1:
+                    raise ValueError("Subsampled OpenEXR channels are not supported")
+                ch_list.append((ch_name, pix_type))
+            if not ch_list:
+                raise ValueError("OpenEXR channel list is empty")
+            channels = ch_list
+        elif attr_name == "compression":
+            if attr_type != "compression" or len(payload) != 1:
+                raise ValueError("Invalid OpenEXR compression attribute")
+            compression = payload[0]
+            if compression not in (0, 1, 2, 3):
+                raise ValueError(
+                    f"Unsupported OpenEXR compression {compression}; supported: NO (0), RLE (1), ZIPS (2), ZIP (3)"
+                )
+        elif attr_name == "dataWindow":
+            if attr_type != "box2i" or len(payload) != 16:
+                raise ValueError("Invalid OpenEXR dataWindow attribute")
+            data_window = struct.unpack("<iiii", payload)
+        elif attr_name == "lineOrder":
+            if attr_type != "lineOrder" or len(payload) != 1 or payload[0] not in (0, 1, 2):
+                raise ValueError("Invalid OpenEXR lineOrder attribute")
+
+    if channels is None or compression is None or data_window is None:
+        raise ValueError("OpenEXR missing required channels, compression, or dataWindow header attributes")
+
+    x_min, y_min, x_max, y_max = data_window
+    width = x_max - x_min + 1
+    height = y_max - y_min + 1
+    if not (1 <= width <= MAX_TEXTURE_DIMENSION and 1 <= height <= MAX_TEXTURE_DIMENSION):
+        raise ValueError(f"OpenEXR dimensions {width}x{height} must lie in 1..{MAX_TEXTURE_DIMENSION}")
+
+    ch_lookup = {name: idx for idx, (name, _) in enumerate(channels)}
+    ch_lower = {name.lower(): idx for idx, (name, _) in enumerate(channels)}
+    if all(c in ch_lookup for c in ("R", "G", "B")):
+        rgb_indices = (ch_lookup["R"], ch_lookup["G"], ch_lookup["B"])
+    elif all(c in ch_lower for c in ("r", "g", "b")):
+        rgb_indices = (ch_lower["r"], ch_lower["g"], ch_lower["b"])
+    elif "y" in ch_lower:
+        yi = ch_lower["y"]
+        rgb_indices = (yi, yi, yi)
+    else:
+        raise ValueError(f"OpenEXR must contain R/G/B (or Y) channels; found {[c[0] for c in channels]}")
+
+    lines_per_block = 16 if compression == 3 else 1
+    num_blocks = (height + lines_per_block - 1) // lines_per_block
+    if pos + num_blocks * 8 > len(data):
+        raise ValueError("Truncated OpenEXR scanline offset table")
+    offsets = struct.unpack_from(f"<{num_blocks}Q", data, pos)
+
+    bytes_per_line = width * sum(_EXR_PIXEL_BYTES[pt] for _, pt in channels)
+    out_rgb = np.empty((height, width, 3), dtype=np.float32)
+    seen_rows = np.zeros(height, dtype=bool)
+
+    for blk_off in offsets:
+        if blk_off < pos + num_blocks * 8 or blk_off + 8 > len(data):
+            raise ValueError(f"Invalid OpenEXR scanline block offset {blk_off}")
+        y_coord, packed_size = struct.unpack_from("<ii", data, blk_off)
+        if not (y_min <= y_coord <= y_max):
+            raise ValueError(f"OpenEXR scanline y={y_coord} outside dataWindow [{y_min}, {y_max}]")
+        block_lines = min(lines_per_block, y_max - y_coord + 1)
+        raw_size = block_lines * bytes_per_line
+        if packed_size <= 0 or packed_size > raw_size or blk_off + 8 + packed_size > len(data):
+            raise ValueError(f"Invalid OpenEXR scanline block packed_size {packed_size} (expected <= {raw_size})")
+        chunk = data[blk_off + 8 : blk_off + 8 + packed_size]
+
+        if compression == 0 or packed_size == raw_size:
+            if packed_size != raw_size:
+                raise ValueError("Uncompressed OpenEXR block size mismatch")
+            raw_block = chunk
+        elif compression in (2, 3):
+            try:
+                dobj = zlib.decompressobj()
+                decomp = dobj.decompress(chunk, raw_size + 1)
+                if not dobj.eof:
+                    decomp += dobj.flush(max(1, raw_size + 1 - len(decomp)))
+            except zlib.error as exc:
+                raise ValueError(f"Invalid OpenEXR ZIP data: {exc}") from exc
+            if len(decomp) != raw_size or not dobj.eof:
+                raise ValueError(f"OpenEXR ZIP decompressed size mismatch (expected {raw_size})")
+            raw_block = _exr_unpredict_and_reorder(decomp)
+        else:
+            decomp = _exr_rle_decompress(chunk, raw_size)
+            raw_block = _exr_unpredict_and_reorder(decomp)
+
+        b_cursor = 0
+        for ly in range(block_lines):
+            row_idx = (y_coord - y_min) + ly
+            if seen_rows[row_idx]:
+                raise ValueError(f"Duplicate OpenEXR scanline y={y_coord + ly}")
+            seen_rows[row_idx] = True
+            decoded_ch: dict[int, np.ndarray] = {}
+            for ch_idx, (_ch_name, pix_type) in enumerate(channels):
+                ch_bytes = width * _EXR_PIXEL_BYTES[pix_type]
+                if ch_idx in rgb_indices:
+                    decoded_ch[ch_idx] = np.frombuffer(
+                        raw_block, dtype=_EXR_PIXEL_DTYPE[pix_type], count=width, offset=b_cursor
+                    ).astype(np.float32)
+                b_cursor += ch_bytes
+            for c_out, ch_idx in enumerate(rgb_indices):
+                out_rgb[row_idx, :, c_out] = decoded_ch[ch_idx]
+
+    if not seen_rows.all():
+        raise ValueError("OpenEXR missing one or more scanlines in dataWindow")
+    if not np.isfinite(out_rgb).all():
+        raise ValueError("OpenEXR contains non-finite (NaN or Inf) radiance values")
+    if float(out_rgb.min()) < -0.1:
+        raise ValueError("OpenEXR contains negative radiance values (< -0.1)")
+    clamped = np.clip(out_rgb, 0.0, MAX_ENV_RADIANCE).astype(np.float32)
+    return EnvironmentMap.from_array(clamped)
+
+
+def load_environment(path: str | Path) -> EnvironmentMap:
+    """Load a Radiance RGBE (.hdr / .pic) or OpenEXR (.exr) equirectangular environment map."""
+    p = Path(path)
+    head = _read_bounded_bytes(p, max_bytes=MAX_ASSET_FILE_BYTES)[:16]
+    if len(head) >= 4 and struct.unpack_from("<I", head, 0)[0] == _EXR_MAGIC:
+        return load_exr(p)
+    if head.startswith(b"#?") or b"FORMAT=32-bit_rle_rgbe" in head:
+        return load_hdr(p)
+    ext = p.suffix.lower()
+    if ext == ".exr":
+        return load_exr(p)
+    if ext in (".hdr", ".pic", ".rgbe"):
+        return load_hdr(p)
+    raise ValueError(f"Unsupported HDR environment map format for {path} (expected .hdr or .exr)")
 
 
 def _mesh_from_indexed(
@@ -412,6 +777,36 @@ def _decode_embedded_image_bytes(img_bytes: bytes) -> TextureMap:
         raise ValueError(f"Invalid GLB embedded image data: {exc}") from exc
 
 
+def _parse_khr_texture_transform(tex_info: dict, label: str) -> tuple[UVTransform | None, int | None]:
+    if "extensions" not in tex_info:
+        return None, None
+    exts = tex_info["extensions"]
+    if not isinstance(exts, dict):
+        raise ValueError(f"GLB {label}.extensions must be an object")
+    if "KHR_texture_transform" not in exts:
+        return None, None
+    khr = exts["KHR_texture_transform"]
+    if not isinstance(khr, dict):
+        raise ValueError(f"GLB {label} KHR_texture_transform must be an object")
+
+    raw_off = khr.get("offset", [0.0, 0.0])
+    raw_sc = khr.get("scale", [1.0, 1.0])
+    raw_rot = khr.get("rotation", 0.0)
+    if not isinstance(raw_off, (list, tuple)) or len(raw_off) != 2:
+        raise ValueError(f"GLB {label} KHR_texture_transform.offset must have 2 numbers")
+    if not isinstance(raw_sc, (list, tuple)) or len(raw_sc) != 2:
+        raise ValueError(f"GLB {label} KHR_texture_transform.scale must have 2 numbers")
+    uv_xf = UVTransform(offset=raw_off, rotation=raw_rot, scale=raw_sc)
+
+    override_tc = None
+    if "texCoord" in khr:
+        tc_val = khr["texCoord"]
+        if not _is_strict_nonneg_int(tc_val):
+            raise ValueError(f"Invalid {label} KHR_texture_transform.texCoord: {tc_val!r}")
+        override_tc = tc_val
+    return uv_xf, override_tc
+
+
 def _node_matrix(node: dict) -> np.ndarray:
     if "matrix" in node:
         raw_m = np.asarray(node["matrix"], dtype=float)
@@ -441,7 +836,7 @@ def _node_matrix(node: dict) -> np.ndarray:
 
 
 def load_glb(path: str | Path, *, scale: float = 1.0, center: bool = False, y_up_to_z_up: bool = True) -> list[tuple[Mesh, Material]]:
-    """Load a binary glTF 2.0 (.glb) asset (including embedded PBR/normal/emissive textures) into (Mesh, Material) pairs."""
+    """Load a binary glTF 2.0 (.glb) asset (including embedded PBR/normal/AO/emissive textures & KHR_texture_transform) into (Mesh, Material) pairs."""
     raw = _read_bounded_bytes(path)
     if len(raw) < 20 or raw[:4] != b"glTF":
         raise ValueError(f"Not a valid binary glTF (.glb) file: {path}")
@@ -531,19 +926,23 @@ def load_glb(path: str | Path, *, scale: float = 1.0, center: bool = False, y_up
         decoded_images[img_idx] = tmap
         return tmap
 
-    def _texture_for(tex_info, label: str) -> TextureMap | None:
+    def _texture_for(tex_info, label: str) -> tuple[TextureMap | None, UVTransform | None]:
         if tex_info is None:
-            return None
+            return None, None
         if not isinstance(tex_info, dict) or "index" not in tex_info:
             raise ValueError(f"GLB {label} must be an object with an index")
         tex_coord = tex_info.get("texCoord", 0)
         if not _is_strict_nonneg_int(tex_coord):
             raise ValueError(f"Invalid {label}.texCoord: {tex_coord!r}")
+        uv_xf, override_tc = _parse_khr_texture_transform(tex_info, label)
+        eff_tc = override_tc if override_tc is not None else tex_coord
         tex_def = _require_index(textures_raw, tex_info["index"], "textures")
         if "source" not in tex_def:
-            return None
+            return None, None
         tmap = _image_for(tex_def["source"])
-        return tmap if tex_coord == 0 else None
+        if eff_tc != 0:
+            return None, None
+        return tmap, uv_xf
 
     def _mat_for(idx) -> Material:
         if idx is None:
@@ -561,25 +960,28 @@ def load_glb(path: str | Path, *, scale: float = 1.0, center: bool = False, y_up
         pbr = m.get("pbrMetallicRoughness", {})
         if not isinstance(pbr, dict):
             raise ValueError("pbrMetallicRoughness must be an object")
-        base_tex = _texture_for(pbr.get("baseColorTexture"), "baseColorTexture")
-        mr_tex = _texture_for(pbr.get("metallicRoughnessTexture"), "metallicRoughnessTexture")
+        base_tex, base_uv = _texture_for(pbr.get("baseColorTexture"), "baseColorTexture")
+        mr_tex, mr_uv = _texture_for(pbr.get("metallicRoughnessTexture"), "metallicRoughnessTexture")
         norm_info = m.get("normalTexture")
-        norm_tex = _texture_for(norm_info, "normalTexture")
+        norm_tex, norm_uv = _texture_for(norm_info, "normalTexture")
         norm_scale = 1.0
         if norm_info is not None:
             raw_ns = norm_info.get("scale", 1.0)
             if isinstance(raw_ns, bool) or not isinstance(raw_ns, (int, float)) or not math.isfinite(float(raw_ns)) or float(raw_ns) < 0.0:
                 raise ValueError("normalTexture.scale must be finite and nonnegative")
             norm_scale = float(raw_ns)
-        em_tex = _texture_for(m.get("emissiveTexture"), "emissiveTexture")
+        em_tex, em_uv = _texture_for(m.get("emissiveTexture"), "emissiveTexture")
         occ_info = m.get("occlusionTexture")
-        occ_tex = _texture_for(occ_info, "occlusionTexture")
+        occ_tex, occ_uv = _texture_for(occ_info, "occlusionTexture")
         occ_strength = 1.0
         if occ_info is not None:
             raw_os = occ_info.get("strength", 1.0)
             if isinstance(raw_os, bool) or not isinstance(raw_os, (int, float)) or not math.isfinite(float(raw_os)) or not (0.0 <= float(raw_os) <= 1.0):
                 raise ValueError("occlusionTexture.strength must be finite and lie in [0, 1]")
             occ_strength = float(raw_os)
+
+        explicit_uvs = [u for u in (base_uv, mr_uv, norm_uv, em_uv, occ_uv) if u is not None]
+        shared_uv = explicit_uvs[0] if explicit_uvs and all(u == explicit_uvs[0] for u in explicit_uvs) else UVTransform()
 
         raw_alpha_mode = m.get("alphaMode", "OPAQUE")
         if not isinstance(raw_alpha_mode, str) or raw_alpha_mode not in ("OPAQUE", "MASK", "BLEND"):
@@ -637,6 +1039,12 @@ def load_glb(path: str | Path, *, scale: float = 1.0, center: bool = False, y_up
             alpha=alpha_val,
             alpha_mode=raw_alpha_mode,
             alpha_cutoff=alpha_cutoff,
+            uv_transform=shared_uv,
+            base_uv_transform=base_uv if base_tex is not None else None,
+            metallic_roughness_uv_transform=mr_uv if mr_tex is not None else None,
+            normal_uv_transform=norm_uv if norm_tex is not None else None,
+            emissive_uv_transform=em_uv if em_tex is not None else None,
+            occlusion_uv_transform=occ_uv if occ_tex is not None else None,
         )
         decoded_materials[idx] = built
         return built

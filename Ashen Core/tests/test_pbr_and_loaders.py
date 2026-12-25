@@ -9,8 +9,15 @@ import numpy as np
 
 import io
 from PIL import Image
+import math
+import zlib
 from ashen_core import (
     Camera,
+    EnvironmentMap,
+    UVTransform,
+    load_environment,
+    load_exr,
+    load_hdr,
     Material,
     Renderer,
     Mesh,
@@ -153,7 +160,7 @@ class PbrAndLoaderTests(unittest.TestCase):
     def test_version_and_pbr_sequence(self):
         import ashen_core
         from ashen_core import render_sequence
-        self.assertEqual(ashen_core.__version__, "0.2.0")
+        self.assertEqual(ashen_core.__version__, "0.2.1")
         scene = Scene(pbr=True, exposure=1.1)
         scene.add(box(1.0, 1.0, 1.0), Material("#d6a856", roughness=0.25, metallic=0.9, clearcoat=0.5))
         with tempfile.TemporaryDirectory() as tmp, Renderer(96, 64, shadow_size=128, samples=1) as renderer:
@@ -450,6 +457,331 @@ class PbrAndLoaderTests(unittest.TestCase):
                 # Both red backdrop (R) and blue foreground glass (B) contribute substantially
                 self.assertGreater(int(px[0]), 90)
                 self.assertGreater(int(px[2]), 80)
+
+    def test_load_hdr_rle_and_uncompressed_orientation(self):
+        def _float_to_rgbe(rgb_f32: np.ndarray) -> np.ndarray:
+            max_c = np.max(rgb_f32, axis=-1)
+            mant, exp = np.frexp(np.where(max_c > 1e-32, max_c, 1.0))
+            scale = np.where(max_c > 1e-32, mant * 256.0 / np.where(max_c > 1e-32, max_c, 1.0), 0.0)
+            out = np.zeros(rgb_f32.shape[:2] + (4,), dtype=np.uint8)
+            out[:, :, :3] = np.clip(rgb_f32 * scale[:, :, None], 0, 255).astype(np.uint8)
+            out[:, :, 3] = np.where(max_c > 1e-32, np.clip(exp + 128, 1, 255), 0).astype(np.uint8)
+            return out
+
+        def _encode_rle_hdr(rgbe: np.ndarray) -> bytes:
+            h, w, _ = rgbe.shape
+            buf = bytearray(f"#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y {h} +X {w}\n".encode("ascii"))
+            for y in range(h):
+                buf.extend(bytes([2, 2, (w >> 8) & 0x7F, w & 0xFF]))
+                for ch in range(4):
+                    row = rgbe[y, :, ch]
+                    # First half as RLE run if constant, second half as literal span
+                    half = w // 2
+                    if np.all(row[:half] == row[0]) and half <= 127:
+                        buf.extend(bytes([128 + half, int(row[0])]))
+                    else:
+                        buf.append(half)
+                        buf.extend(row[:half].tobytes())
+                    rem = w - half
+                    buf.append(rem)
+                    buf.extend(row[half:].tobytes())
+            return bytes(buf)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            src = np.zeros((16, 32, 3), dtype=np.float32)
+            src[:, :16] = [12.0, 3.5, 0.25]
+            src[:8, 16:] = [0.2, 6.0, 1.5]
+            src[8:, 16:] = [0.0, 0.0, 0.0]
+            rgbe = _float_to_rgbe(src)
+
+            rle_path = Path(tmp) / "studio_rle.hdr"
+            rle_path.write_bytes(_encode_rle_hdr(rgbe))
+            em_rle = load_hdr(rle_path)
+            self.assertEqual((em_rle.width, em_rle.height), (32, 16))
+            arr_rle = em_rle.to_array()
+            self.assertTrue(np.allclose(arr_rle[:, :16], src[:, :16], rtol=0.02, atol=0.05))
+            self.assertTrue(np.allclose(arr_rle[8:, 16:], 0.0, atol=1e-6))
+
+            # Uncompressed bottom-up (+Y) & right-to-left (-X) orientation check via load_environment
+            flipped_rgbe = rgbe[::-1, ::-1].copy()
+            flat_path = Path(tmp) / "flat_flipped.hdr"
+            flat_path.write_bytes(
+                f"#?RGBE\nFORMAT=32-bit_rle_rgbe\n\n+Y 16 -X 32\n".encode("ascii") + flipped_rgbe.tobytes()
+            )
+            em_flat = load_environment(flat_path)
+            self.assertTrue(np.allclose(em_flat.to_array(), arr_rle, atol=1e-6))
+
+    def test_load_exr_uncompressed_rle_zips_and_zip(self):
+        def _exr_predict_and_interleave(raw: bytes) -> bytes:
+            src = np.frombuffer(raw, dtype=np.uint8)
+            half = (len(src) + 1) // 2
+            inter = np.empty_like(src)
+            inter[:half] = src[0::2]
+            inter[half:] = src[1::2]
+            out = np.empty_like(inter)
+            out[0] = inter[0]
+            if len(inter) > 1:
+                out[1:] = ((inter[1:].astype(np.int32) - inter[:-1].astype(np.int32) + 128) & 0xFF).astype(np.uint8)
+            return out.tobytes()
+
+        def _packbits_encode(data: bytes) -> bytes:
+            # Simple literal chunks of <= 128 bytes
+            out = bytearray()
+            for i in range(0, len(data), 120):
+                seg = data[i:i + 120]
+                out.extend(struct.pack("<b", -len(seg)))
+                out.extend(seg)
+            return bytes(out)
+
+        def _write_exr(path: Path, channels_spec: list[tuple[str, int, np.ndarray]], compression: int) -> None:
+            h, w = channels_spec[0][2].shape
+            hdr = bytearray(struct.pack("<II", 20000630, 2))
+            def _attr(name: str, atype: str, payload: bytes) -> None:
+                hdr.extend(name.encode("ascii") + b"\x00" + atype.encode("ascii") + b"\x00")
+                hdr.extend(struct.pack("<i", len(payload)) + payload)
+
+            ch_payload = bytearray()
+            for cname, ptype, _ in channels_spec:
+                ch_payload.extend(cname.encode("ascii") + b"\x00")
+                ch_payload.extend(struct.pack("<iB3xii", ptype, 0, 1, 1))
+            ch_payload.append(0)
+            _attr("channels", "chlist", bytes(ch_payload))
+            _attr("compression", "compression", bytes([compression]))
+            _attr("dataWindow", "box2i", struct.pack("<iiii", 0, 0, w - 1, h - 1))
+            _attr("lineOrder", "lineOrder", b"\x00")
+            hdr.append(0)
+
+            lpb = 16 if compression == 3 else 1
+            blocks = []
+            for y0 in range(0, h, lpb):
+                y1 = min(h, y0 + lpb)
+                raw_parts = []
+                for y in range(y0, y1):
+                    for _cname, ptype, arr in channels_spec:
+                        dt = "<f4" if ptype == 2 else "<f2"
+                        raw_parts.append(np.asarray(arr[y], dtype=dt).tobytes())
+                raw_blk = b"".join(raw_parts)
+                if compression == 0:
+                    comp_blk = raw_blk
+                elif compression in (2, 3):
+                    pred = _exr_predict_and_interleave(raw_blk)
+                    z = zlib.compress(pred, level=6)
+                    comp_blk = z if len(z) < len(raw_blk) else raw_blk
+                else:
+                    pred = _exr_predict_and_interleave(raw_blk)
+                    r = _packbits_encode(pred)
+                    comp_blk = r if len(r) < len(raw_blk) else raw_blk
+                blocks.append(struct.pack("<ii", y0, len(comp_blk)) + comp_blk)
+
+            table_start = len(hdr) + len(blocks) * 8
+            offsets = []
+            cur = table_start
+            for b in blocks:
+                offsets.append(cur)
+                cur += len(b)
+            path.write_bytes(bytes(hdr) + struct.pack(f"<{len(offsets)}Q", *offsets) + b"".join(blocks))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            h, w = 36, 40
+            yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+            r_ch = 0.25 + 10.0 * (xx / w)
+            g_ch = 0.5 + 4.0 * (yy / h)
+            b_ch = 2.25 * np.ones((h, w), dtype=np.float32)
+            a_ch = np.ones((h, w), dtype=np.float32)
+            expected = np.stack((r_ch, g_ch, b_ch), axis=-1)
+
+            # 1) NO_COMPRESSION FLOAT
+            p_no = Path(tmp) / "no_f32.exr"
+            _write_exr(p_no, [("B", 2, b_ch), ("G", 2, g_ch), ("R", 2, r_ch)], compression=0)
+            self.assertTrue(np.allclose(load_exr(p_no).to_array(), expected, atol=1e-6))
+
+            # 2) ZIPS_COMPRESSION HALF with alpha channel
+            p_zips = Path(tmp) / "zips_f16.exr"
+            _write_exr(p_zips, [("A", 1, a_ch), ("B", 1, b_ch), ("G", 1, g_ch), ("R", 1, r_ch)], compression=2)
+            self.assertTrue(np.allclose(load_environment(p_zips).to_array(), expected, rtol=2e-3, atol=5e-3))
+
+            # 3) ZIP_COMPRESSION (16-line blocks: 16 + 16 + 4 rows) HALF
+            p_zip = Path(tmp) / "zip16_f16.exr"
+            _write_exr(p_zip, [("B", 1, b_ch), ("G", 1, g_ch), ("R", 1, r_ch)], compression=3)
+            self.assertTrue(np.allclose(load_exr(p_zip).to_array(), expected, rtol=2e-3, atol=5e-3))
+
+            # 4) RLE_COMPRESSION HALF single luminance channel Y
+            y_lum = np.full((12, 32), 3.5, dtype=np.float32)
+            p_rle = Path(tmp) / "rle_y.exr"
+            _write_exr(p_rle, [("Y", 1, y_lum)], compression=1)
+            self.assertTrue(np.allclose(load_exr(p_rle).to_array(), 3.5, atol=1e-3))
+
+    def test_hdr_environment_skybox_rotation_and_pbr_ibl(self):
+        # Equirectangular map: +X center (u ~ 0.5) = intense warm orange (14, 2, 0.1), -X seam (u ~ 0/1) = cool blue (0.1, 1.5, 12)
+        w, h = 64, 32
+        hdr_arr = np.zeros((h, w, 3), dtype=np.float32)
+        hdr_arr[:, 16:48] = [14.0, 1.8, 0.1]
+        hdr_arr[:, :16] = [0.1, 1.5, 12.0]
+        hdr_arr[:, 48:] = [0.1, 1.5, 12.0]
+        env = EnvironmentMap.from_array(hdr_arr)
+
+        with Renderer(128, 96, shadow_size=256, samples=1) as renderer:
+            # 1) Skybox looking toward +X vs rotated 180 deg
+            cam_px = Camera.look_at((0.0, 0.0, 0.0), (5.0, 0.0, 0.0), fov=45.0)
+            s_sky0 = Scene(pbr=True, fog=0.0, env_map=env, env_intensity=1.0, env_rotation=0.0, env_background=True)
+            img0 = renderer.render(s_sky0, cam_px)
+            self.assertGreater(int(img0[48, 64, 0]), int(img0[48, 64, 2]) + 100)
+
+            s_sky180 = Scene(pbr=True, fog=0.0, env_map=env, env_intensity=1.0, env_rotation=180.0, env_background=True)
+            img180 = renderer.render(s_sky180, cam_px)
+            self.assertGreater(int(img180[48, 64, 2]), int(img180[48, 64, 0]) + 100)
+
+            # 2) Pure IBL lighting (Sun power=0, fill_power=0, env_background=False keeps dark backdrop)
+            s_ibl = Scene(
+                sun=Sun(direction=(0.0, 0.0, 1.0), power=0.0),
+                ambient=0.0,
+                fog=0.0,
+                horizon=(0.02, 0.02, 0.02),
+                zenith=(0.02, 0.02, 0.02),
+                pbr=True,
+                fill_power=0.0,
+                env_map=env,
+                env_intensity=1.0,
+                env_background=False,
+            )
+            # Two chrome plates tilted so left plate reflects -X (blue) and right plate reflects +X (orange) toward camera at (0, -4, 0.5)
+            chrome = Material("#ffffff", roughness=0.06, metallic=1.0, clearcoat=0.6)
+            s_ibl.add(box(1.1, 0.15, 1.1), chrome, position=(-0.8, 0.0, 0.0), rotation=(0.0, 0.0, -45.0))
+            s_ibl.add(box(1.1, 0.15, 1.1), chrome, position=(0.8, 0.0, 0.0), rotation=(0.0, 0.0, 45.0))
+            cam_front = Camera.look_at((0.0, -3.6, 0.55), (0.0, 0.0, 0.55), fov=42.0)
+            img_ibl = renderer.render(s_ibl, cam_front)
+            # Corner pixel shows dark procedural studio background (env_background=False)
+            self.assertLess(int(img_ibl[4, 4].max()), 20)
+            left_plate = img_ibl[48, 38]
+            right_plate = img_ibl[48, 90]
+            self.assertGreater(int(left_plate[2]), int(left_plate[0]) + 60)
+            self.assertGreater(int(right_plate[0]), int(right_plate[2]) + 60)
+
+    def test_khr_texture_transform_scale_rotation_offset_and_mask_shadow(self):
+        # Verify Khronos spec UV matrix math: (1, 0) rotated +pi/2 CCW around (0,0) -> (0, -1) + offset
+        xf = UVTransform(offset=(0.25, 1.0), rotation=math.pi / 2.0, scale=(2.0, 1.0))
+        mapped = xf.apply([0.5, 0.0])
+        self.assertAlmostEqual(float(mapped[0]), 0.25, places=5)
+        self.assertAlmostEqual(float(mapped[1]), 0.0, places=5)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            # RGBA texture: left half (u < 0.5) transparent red hole (alpha=0), right half (u >= 0.5) opaque gold (alpha=255)
+            mask_arr = np.zeros((16, 16, 4), dtype=np.uint8)
+            mask_arr[:, :8] = [255, 30, 20, 0]
+            mask_arr[:, 8:] = [245, 205, 45, 255]
+            mbuf = io.BytesIO()
+            Image.fromarray(mask_arr, "RGBA").save(mbuf, format="PNG")
+            mask_png = mbuf.getvalue()
+
+            # Horizontal split RGB texture: top half (v < 0.5) pure red, bottom half (v >= 0.5) pure green
+            rot_arr = np.zeros((16, 16, 3), dtype=np.uint8)
+            rot_arr[:8, :] = [250, 20, 20]
+            rot_arr[8:, :] = [20, 245, 30]
+            rbuf = io.BytesIO()
+            Image.fromarray(rot_arr, "RGB").save(rbuf, format="PNG")
+            rot_png = rbuf.getvalue()
+
+            positions = np.array([[-1.0, -1.0, 0.0], [1.0, -1.0, 0.0], [1.0, 1.0, 0.0], [-1.0, 1.0, 0.0]], dtype=np.float32)
+            normals = np.array([[0.0, 0.0, 1.0]] * 4, dtype=np.float32)
+            uvs = np.array([[0.0, 1.0], [1.0, 1.0], [1.0, 0.0], [0.0, 0.0]], dtype=np.float32)
+            indices = np.array([0, 1, 2, 0, 2, 3], dtype=np.uint16)
+
+            chunks = [positions.tobytes(), normals.tobytes(), uvs.tobytes(), indices.tobytes(), mask_png, rot_png]
+            bvs, padded, cur = [], [], 0
+            for piece in chunks:
+                bvs.append({"buffer": 0, "byteOffset": cur, "byteLength": len(piece)})
+                pad = (4 - len(piece) % 4) % 4
+                padded.append(piece + (b"\x00" * pad))
+                cur += len(piece) + pad
+            bin_blob = b"".join(padded)
+
+            gltf = {
+                "asset": {"version": "2.0"},
+                "extensionsUsed": ["KHR_texture_transform"],
+                "scene": 0,
+                "scenes": [{"nodes": [0, 1]}],
+                "nodes": [{"mesh": 0}, {"mesh": 1}],
+                "meshes": [
+                    {"primitives": [{"attributes": {"POSITION": 0, "NORMAL": 1, "TEXCOORD_0": 2}, "indices": 3, "material": 0}]},
+                    {"primitives": [{"attributes": {"POSITION": 0, "NORMAL": 1, "TEXCOORD_0": 2}, "indices": 3, "material": 1}]},
+                ],
+                "images": [{"bufferView": 4, "mimeType": "image/png"}, {"bufferView": 5, "mimeType": "image/png"}],
+                "textures": [{"source": 0}, {"source": 1}],
+                "materials": [
+                    {
+                        # texCoord=1 on base info overridden back to texCoord=0 by KHR_texture_transform + offset=[0.5, 0.0]
+                        # shifting u by +0.5 wraps opaque right half onto left half (x<0) and transparent hole onto right half (x>0)!
+                        "pbrMetallicRoughness": {
+                            "baseColorTexture": {
+                                "index": 0,
+                                "texCoord": 1,
+                                "extensions": {"KHR_texture_transform": {"offset": [0.5, 0.0], "scale": [1.0, 1.0], "texCoord": 0}},
+                            },
+                            "metallicFactor": 0.1,
+                            "roughnessFactor": 0.5,
+                        },
+                        "alphaMode": "MASK",
+                        "alphaCutoff": 0.5,
+                    },
+                    {
+                        # Rotate top/bottom red/green texture by -pi/2 around (0,0) with offset [0, 1] -> left half red, right half green!
+                        "pbrMetallicRoughness": {
+                            "baseColorTexture": {
+                                "index": 1,
+                                "extensions": {"KHR_texture_transform": {"offset": [0.0, 0.0], "rotation": -math.pi / 2.0, "scale": [1.0, 1.0]}},
+                            },
+                            "metallicFactor": 0.0,
+                            "roughnessFactor": 0.8,
+                        },
+                    },
+                ],
+                "bufferViews": bvs,
+                "accessors": [
+                    {"bufferView": 0, "componentType": 5126, "count": 4, "type": "VEC3"},
+                    {"bufferView": 1, "componentType": 5126, "count": 4, "type": "VEC3"},
+                    {"bufferView": 2, "componentType": 5126, "count": 4, "type": "VEC2"},
+                    {"bufferView": 3, "componentType": 5123, "count": 6, "type": "SCALAR"},
+                ],
+                "buffers": [{"byteLength": len(bin_blob)}],
+            }
+            jb = json.dumps(gltf).encode("utf-8")
+            jb += b" " * ((4 - len(jb) % 4) % 4)
+            glb_path = Path(tmp) / "khr_uv.glb"
+            glb_path.write_bytes(
+                struct.pack("<4sII", b"glTF", 2, 12 + 8 + len(jb) + 8 + len(bin_blob))
+                + struct.pack("<II", len(jb), 0x4E4F534A) + jb
+                + struct.pack("<II", len(bin_blob), 0x004E4942) + bin_blob
+            )
+
+            parts = load_glb(glb_path, y_up_to_z_up=False)
+            (mask_mesh, mask_mat), (rot_mesh, rot_mat) = parts
+            self.assertEqual(mask_mat.uv_transform.offset, (0.5, 0.0))
+            self.assertAlmostEqual(rot_mat.uv_transform.rotation, -math.pi / 2.0, places=5)
+
+            with Renderer(128, 128, shadow_size=512, samples=1) as renderer:
+                cam = Camera.look_at((0.0, -0.01, 2.8), (0.0, 0.0, 0.0), fov=45.0)
+
+                # 1) Rotated texture: u' = cos(-pi/2)*u + sin(-pi/2)*v = -v, v' = -sin(-pi/2)*u + cos(-pi/2)*v = u
+                # So left half (u < 0.5 -> v' < 0.5) samples RED top half; right half (u > 0.5 -> v' > 0.5) samples GREEN bottom half!
+                sc_rot = Scene(sun=Sun(direction=(0.0, 0.0, 1.0), power=2.5, color=(1.0, 1.0, 1.0)), ambient=0.4, fog=0.0, pbr=True)
+                sc_rot.add(rot_mesh, rot_mat)
+                img_rot = renderer.render(sc_rot, cam)
+                self.assertGreater(int(img_rot[64, 40, 0]), int(img_rot[64, 40, 1]) + 80)
+                self.assertGreater(int(img_rot[64, 88, 1]), int(img_rot[64, 88, 0]) + 80)
+
+                # 2) Transformed MASK cutout + shadow casting: offset=[0.5, 0.0] puts opaque gold on LEFT (x<0) and hole on RIGHT (x>0)!
+                cam_angle = Camera.look_at((0.0, -2.6, 1.2), (0.0, 0.0, -0.5), fov=45.0)
+                sc_sh = Scene(
+                    sun=Sun(direction=(0.0, 0.0, 1.0), power=3.5, color=(1.0, 1.0, 1.0)),
+                    ambient=0.20, fog=0.0, horizon=(0.1, 0.1, 0.1), zenith=(0.1, 0.1, 0.1),
+                    pbr=True, fill_power=0.0,
+                )
+                sc_sh.add(box(4.0, 4.0, 0.1), Material("#ffffff", roughness=0.9), position=(0.0, 0.0, -0.6))
+                sc_sh.add(mask_mesh, mask_mat, position=(0.0, 0.0, 1.8))
+                img_sh = renderer.render(sc_sh, cam_angle)
+                # Floor right of x=0 (under shifted alpha=0 hole) is lit; floor left of x=0 (under shifted opaque gold) is shadowed!
+                self.assertGreater(int(img_sh[70, 86].mean()), int(img_sh[70, 42].mean()) + 40)
+
 
 if __name__ == "__main__":
     unittest.main()
