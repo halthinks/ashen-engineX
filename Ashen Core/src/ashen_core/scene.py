@@ -1,5 +1,5 @@
-# Modified in 2026 by halthinks (ashen-engineX 0.2.0) from Ashen Core 0.1.0rc6:
-# added TextureMap, Mesh.uvs, PBR clearcoat/emissive/texture Material fields, Camera roll, Scene PBR controls, and Scene.add_asset().
+# Modified in 2026 by halthinks (ashen-engineX 0.2.1) from Ashen Core 0.1.0rc6:
+# added TextureMap, EnvironmentMap, UVTransform, Mesh.uvs, PBR/alpha/UV Material fields, Camera roll, and Scene HDR IBL controls.
 """Scene data and coordinate conventions for Ashen Core."""
 from dataclasses import dataclass, field
 import math
@@ -7,6 +7,7 @@ import math
 import numpy as np
 
 MAX_TEXTURE_DIMENSION = 4096
+MAX_ENV_RADIANCE = 65000.0
 _VALID_ALPHA_MODES = frozenset({"OPAQUE", "MASK", "BLEND"})
 
 
@@ -36,6 +37,20 @@ def _hex_to_linear_rgb(value):
     hex_str = value.removeprefix("#")
     rgb = np.array([int(hex_str[i:i + 2], 16) / 255.0 for i in (0, 2, 4)])
     return np.where(rgb <= 0.04045, rgb / 12.92, ((rgb + 0.055) / 1.055) ** 2.4)
+
+
+def _validate_vec2(value, label: str) -> tuple[float, float]:
+    if isinstance(value, (str, bytes)) or not hasattr(value, "__len__") or len(value) != 2:
+        raise ValueError(f"{label} must be a 2-element numeric sequence")
+    out = []
+    for item in value:
+        if isinstance(item, bool) or not isinstance(item, (int, float, np.floating, np.integer)):
+            raise ValueError(f"{label} components must be finite numbers")
+        fval = float(item)
+        if not math.isfinite(fval):
+            raise ValueError(f"{label} components must be finite numbers")
+        out.append(fval)
+    return (out[0], out[1])
 
 
 @dataclass(frozen=True)
@@ -79,6 +94,99 @@ class TextureMap:
         has_alpha = "A" in image.getbands() or "transparency" in getattr(image, "info", {})
         conv = image.convert("RGBA" if has_alpha else "RGB")
         return cls.from_array(np.asarray(conv, dtype=np.uint8))
+
+
+@dataclass(frozen=True)
+class EnvironmentMap:
+    """Immutable top-down linear RGB float32 equirectangular HDR environment map."""
+    width: int
+    height: int
+    data: bytes
+
+    def __post_init__(self):
+        for val, label in ((self.width, "width"), (self.height, "height")):
+            if isinstance(val, bool) or not isinstance(val, int):
+                raise ValueError(f"EnvironmentMap {label} must be an integer")
+        if not (1 <= self.width <= MAX_TEXTURE_DIMENSION and 1 <= self.height <= MAX_TEXTURE_DIMENSION):
+            raise ValueError(
+                f"EnvironmentMap dimensions must lie in 1..{MAX_TEXTURE_DIMENSION} (got {self.width}x{self.height})"
+            )
+        if not isinstance(self.data, bytes) or len(self.data) != self.width * self.height * 12:
+            raise ValueError("EnvironmentMap data must be packed little-endian float32 RGB bytes (width * height * 12)")
+        arr = np.frombuffer(self.data, dtype="<f4")
+        if not np.isfinite(arr).all() or (arr < 0.0).any():
+            raise ValueError("EnvironmentMap radiance values must be finite and nonnegative")
+
+    @classmethod
+    def from_array(cls, pixels) -> "EnvironmentMap":
+        arr = np.asarray(pixels)
+        if arr.dtype == np.bool_ or not np.issubdtype(arr.dtype, np.number):
+            raise ValueError("EnvironmentMap.from_array expects a numeric array")
+        if arr.ndim == 2:
+            arr = np.repeat(arr[:, :, None], 3, axis=2)
+        if arr.ndim != 3 or arr.shape[2] not in (3, 4):
+            raise ValueError("EnvironmentMap.from_array expects shape H×W×3 or H×W×4")
+        rgb = np.asarray(arr[:, :, :3], dtype=np.float32)
+        h, w, _ = rgb.shape
+        if not (1 <= w <= MAX_TEXTURE_DIMENSION and 1 <= h <= MAX_TEXTURE_DIMENSION):
+            raise ValueError(f"EnvironmentMap dimensions must lie in 1..{MAX_TEXTURE_DIMENSION} (got {w}x{h})")
+        if not np.isfinite(rgb).all() or (rgb < 0.0).any():
+            raise ValueError("EnvironmentMap radiance values must be finite and nonnegative")
+        clamped = np.minimum(rgb, np.float32(MAX_ENV_RADIANCE))
+        return cls(int(w), int(h), np.ascontiguousarray(clamped, dtype="<f4").tobytes())
+
+    def to_array(self) -> np.ndarray:
+        return np.frombuffer(self.data, dtype="<f4").reshape(self.height, self.width, 3).astype(np.float32, copy=True)
+
+    def to_rgba16f_bytes(self) -> bytes:
+        rgb = np.minimum(
+            np.frombuffer(self.data, dtype="<f4").reshape(self.height, self.width, 3),
+            np.float32(MAX_ENV_RADIANCE),
+        )
+        rgba = np.empty((self.height, self.width, 4), dtype="<f2")
+        rgba[:, :, :3] = rgb.astype("<f2")
+        rgba[:, :, 3] = np.float16(1.0)
+        return np.ascontiguousarray(rgba).tobytes()
+
+
+@dataclass(frozen=True)
+class UVTransform:
+    """glTF 2.0 KHR_texture_transform 2D affine UV transform (scale -> rotation in radians -> offset)."""
+    offset: tuple[float, float] = (0.0, 0.0)
+    rotation: float = 0.0
+    scale: tuple[float, float] = (1.0, 1.0)
+
+    def __post_init__(self):
+        off = _validate_vec2(self.offset, "UVTransform.offset")
+        sc = _validate_vec2(self.scale, "UVTransform.scale")
+        if isinstance(self.rotation, bool) or not isinstance(self.rotation, (int, float, np.floating, np.integer)):
+            raise ValueError("UVTransform.rotation must be a finite number in radians")
+        rot = float(self.rotation)
+        if not math.isfinite(rot):
+            raise ValueError("UVTransform.rotation must be a finite number in radians")
+        object.__setattr__(self, "offset", off)
+        object.__setattr__(self, "rotation", rot)
+        object.__setattr__(self, "scale", sc)
+
+    def packed(self) -> tuple[float, float, float, float, float, float]:
+        c = math.cos(self.rotation)
+        s = math.sin(self.rotation)
+        sx, sy = self.scale
+        tx, ty = self.offset
+        return (c * sx, s * sy, -s * sx, c * sy, tx, ty)
+
+    def apply(self, uvs) -> np.ndarray:
+        arr = np.asarray(uvs, dtype=np.float64)
+        if arr.shape == (2,):
+            m00, m01, m10, m11, tx, ty = self.packed()
+            return np.array([m00 * arr[0] + m01 * arr[1] + tx, m10 * arr[0] + m11 * arr[1] + ty], dtype=np.float32)
+        if arr.ndim != 2 or arr.shape[1] != 2 or not np.isfinite(arr).all():
+            raise ValueError("UVTransform.apply expects finite (2,) or (N, 2) UV coordinates")
+        m00, m01, m10, m11, tx, ty = self.packed()
+        out = np.empty_like(arr, dtype=np.float32)
+        out[:, 0] = (m00 * arr[:, 0] + m01 * arr[:, 1] + tx).astype(np.float32)
+        out[:, 1] = (m10 * arr[:, 0] + m11 * arr[:, 1] + ty).astype(np.float32)
+        return out
 
 
 def _coerce_texture(value, field_name: str) -> TextureMap | None:
@@ -133,6 +241,12 @@ class Material:
     alpha: float = 1.0
     alpha_mode: str = "OPAQUE"
     alpha_cutoff: float = 0.5
+    uv_transform: UVTransform = field(default_factory=UVTransform)
+    base_uv_transform: UVTransform | None = None
+    metallic_roughness_uv_transform: UVTransform | None = None
+    normal_uv_transform: UVTransform | None = None
+    emissive_uv_transform: UVTransform | None = None
+    occlusion_uv_transform: UVTransform | None = None
 
     def __post_init__(self):
         _validate_hex_rgb(self.color, "color")
@@ -158,6 +272,28 @@ class Material:
         object.__setattr__(self, "alpha_mode", self.alpha_mode.strip().upper())
         for attr in ("base_texture", "metallic_roughness_texture", "normal_texture", "emissive_texture", "occlusion_texture"):
             object.__setattr__(self, attr, _coerce_texture(getattr(self, attr), attr))
+        if not isinstance(self.uv_transform, UVTransform):
+            raise TypeError("uv_transform must be a UVTransform")
+        for uv_attr in (
+            "base_uv_transform",
+            "metallic_roughness_uv_transform",
+            "normal_uv_transform",
+            "emissive_uv_transform",
+            "occlusion_uv_transform",
+        ):
+            uv_val = getattr(self, uv_attr)
+            if uv_val is not None and not isinstance(uv_val, UVTransform):
+                raise TypeError(f"{uv_attr} must be a UVTransform or None")
+
+    def effective_uv_transforms(self) -> tuple[UVTransform, UVTransform, UVTransform, UVTransform, UVTransform]:
+        default_uv = self.uv_transform
+        return (
+            self.base_uv_transform if self.base_uv_transform is not None else default_uv,
+            self.metallic_roughness_uv_transform if self.metallic_roughness_uv_transform is not None else default_uv,
+            self.normal_uv_transform if self.normal_uv_transform is not None else default_uv,
+            self.emissive_uv_transform if self.emissive_uv_transform is not None else default_uv,
+            self.occlusion_uv_transform if self.occlusion_uv_transform is not None else default_uv,
+        )
 
     def linear_rgb(self):
         return _hex_to_linear_rgb(self.color)
@@ -255,6 +391,10 @@ class Scene:
     exposure: float = 1.0
     fill_color: tuple = (0.32, 0.64, 0.88)
     fill_power: float = 0.45
+    env_map: EnvironmentMap | None = None
+    env_intensity: float = 1.0
+    env_rotation: float = 0.0
+    env_background: bool = True
     objects: list = field(default_factory=list, init=False)
 
     def add(self, mesh, material, position=(0,0,0), rotation=(0,0,0), scale=(1,1,1), casts_shadow=True):

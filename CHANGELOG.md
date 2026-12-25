@@ -1,0 +1,46 @@
+# Changelog
+
+All notable changes to **Ashen Engine X** (`halthinks/ashen-engineX`) are documented in this file.
+
+## v0.2.1 (2026-12-25)
+
+Cross-platform headless Linux OpenGL 3.3 Core (`EGL` / `X11` / `OSMesa`) and Windows `WGL` release of **Ashen Engine X** (`ashen-core 0.2.1`), adding zero-dependency Radiance `.hdr` and OpenEXR `.exr` equirectangular environment maps with roughness-prefiltered PBR image-based lighting (IBL), glTF 2.0 `KHR_texture_transform` UV scale/rotation/offset support across all PBR and shadow-cutout passes, and the glTF 2.0 `occlusionTexture` / `alphaMode` + L4 NVENC benchmark suite from `#11`.
+
+### Highlights
+- **HDR Equirectangular `.hdr` / `.exr` Environment Maps & PBR IBL (`#12`)**:
+  - Zero-dependency Radiance RGBE loader (`load_hdr` for `.hdr` / `.pic`, supporting adaptive scanline RLE and uncompressed scanlines with `EXPOSURE` header scaling) and single-part scanline OpenEXR v2 loader (`load_exr` for `.exr`, supporting `NO`, `RLE`, `ZIPS`, and `ZIP` compression with predictor + byte-interleave reconstruction across `HALF`, `FLOAT`, and `UINT` channels), unified under `load_environment()` and `EnvironmentMap`.
+  - Cross-verified against native C++ OpenCV / IlmImf `.exr` and Radiance `.hdr` encoders on Linux (`0.0` max abs error on `FLOAT` ZIP `.exr`, `2.44e-05` max abs error on `HALF` ZIP `.exr`, `9.38e-03` max abs error on 8-bit mantissa RGBE `.hdr`).
+  - Mipmapped `GL_RGBA16F` equirectangular upload on texture unit `8` (`GL_REPEAT` horizontal wrap, `GL_CLAMP_TO_EDGE` polar clamp) driving live skybox background rendering in `sky.frag` and roughness-prefiltered diffuse irradiance, Cook-Torrance GGX specular reflections, and clearcoat reflections in `surface.frag`.
+  - Scene-level controls via `Scene(env_map=..., env_intensity=1.0, env_rotation=0.0, env_background=True)` and new `--env`, `--env-intensity`, `--env-rotation`, and `--no-env-background` CLI options (plus procedural studio `.hdr` generation) in `examples/glb_prores_studio.py`.
+- **glTF 2.0 `KHR_texture_transform` UV Scale, Rotation & Offset (`#12`)**:
+  - Full parsing and validation of `extensions.KHR_texture_transform` (`offset`, counter-clockwise `rotation` in radians, `scale`, and `texCoord` validation) across all 5 glTF 2.0 PBR texture slots (`baseColorTexture`, `metallicRoughnessTexture`, `normalTexture`, `occlusionTexture`, `emissiveTexture`) in `load_glb()`, including proper enforcement when listed in `extensionsRequired`.
+  - First-class `UVTransform(offset=(0.0, 0.0), rotation=0.0, scale=(1.0, 1.0))` dataclass with material-wide `Material.uv_transform` and per-slot `*_uv_transform` overrides, cotangent normal-map derivative rotation in `surface.frag`, and UV-transformed `MASK` / high-opacity `BLEND` cutout shadow maps in `depth.frag`.
+- **glTF 2.0 `occlusionTexture` & `alphaMode` (`OPAQUE` / `MASK` / `BLEND`), ProRes 422 Studio & L4 NVENC Benchmarks (`#11`)**:
+  - Ambient occlusion `.r`-channel IBL attenuation (`occlusion_texture`, `occlusion_strength`), alpha-cutout `MASK` fragment discard + shadow casting, and view-dependent back-to-front centroid sorting for translucent `BLEND` surfaces across primary and mirror passes.
+  - Zero-PNG textured GLB -> 10-bit Apple ProRes 422 studio pipeline (`examples/glb_prores_studio.py`) and reproducible 1080p / 4K UHD / 8K UHD GPU + NVENC benchmark suite (`examples/benchmark_gpu_nvenc.py`).
+
+### Security Hardening & Verification
+- **Fail-Closed HDR/EXR & glTF Extension Validation (`#12`)**: Bounded dimension/pixel caps (`<= 8192` per axis, `<= 33,554,432` pixels), non-finite/negative float sanitization, OpenEXR tiled/deep/multi-part rejection and zlib decompression caps, strict finite validation on `UVTransform` fields, and **56/56 passing tests** (`47` unit/PBR/loader/red-team tests, `3` ordered-pass tests, `6` manifest integrity tests) verified live on NVIDIA L4 (`EGL`, driver `580.82.07`).
+
+### Quick Install & Verification
+```bash
+pip install "git+https://github.com/halthinks/ashen-engineX.git@v0.2.1#subdirectory=Ashen Core"
+ashen doctor
+```
+
+To build and verify deterministic local release distributions (`Ashen-Core-X-0.2.1.zip`, wheel, sdist, and `SHA256SUMS.txt`):
+```bash
+git clone https://github.com/halthinks/ashen-engineX.git
+cd ashen-engineX
+bash ./scripts/verify_release.sh ./dist
+```
+
+### Verified Integrity Digests (`v0.2.1`)
+- `Ashen Core/SOURCE.sha256` (97 entries, `first_shot.py` `EXPECTED`): `f6aef2ffa946513c81dab8bd8b2faa7ee5e51df52b94bcd2abc94fe4869ac976`
+- Deterministic `Ashen-Core-X-0.2.1.zip` (99 files): `c26f6eb22f23fd7f496b548a3a56a59f40b2800ae362b8b0c977a10e33dfee15`
+- `ashen_core-0.2.1-py3-none-any.whl` (NVIDIA L4 verification build): `1effd2dbade91080d350021b0f8164471c32807879d5872604ffcc122186eb79`
+- `ashen_core-0.2.1.tar.gz` (NVIDIA L4 verification build): `595edf15cf3cc6013a6a14827d23482056af5728c2e846f91564e6021af41904`
+
+## v0.2.0 (2026-12-24)
+
+Initial public release of **Ashen Engine X** (`ashen-core 0.2.0`): headless Linux OpenGL 3.3 Core (`EGL` / `X11` / `OSMesa`) + Windows `WGL`, Cook-Torrance GGX PBR + embedded glTF 2.0 textures, zero-PNG `render_video()` streaming, BT.709 H.264 / HEVC (`hvc1`) / NVENC / 10-bit ProRes 422 export, PEP 639 SPDX packaging, and 5-track parser/shader hardening (`#1`–`#10`).

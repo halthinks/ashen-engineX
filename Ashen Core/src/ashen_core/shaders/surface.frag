@@ -1,5 +1,5 @@
 #version 330
-// Modified in 2026 by halthinks (ashen-engineX 0.2.0) from Ashen Core 0.1.0rc6: added Cook-Torrance GGX PBR, clearcoat, emissive, glTF 2.0 PBR/cotangent-normal textures, studio softbox IBL, and ACES filmic tone mapping.
+// Modified in 2026 by halthinks (ashen-engineX 0.2.1) from Ashen Core 0.1.0rc6: added Cook-Torrance GGX PBR, clearcoat, emissive, glTF PBR/normal/AO/KHR_texture_transform textures, HDR equirectangular IBL, and ACES filmic tone mapping.
 in vec3 world_pos;
 in vec3 world_normal;
 in vec2 tex_uv;
@@ -20,8 +20,16 @@ uniform sampler2D metallic_roughness_map;
 uniform sampler2D normal_map;
 uniform sampler2D emissive_map;
 uniform sampler2D occlusion_map;
+uniform sampler2D env_map;
 uniform ivec4 tex_flags;
 uniform int has_occlusion_map;
+uniform int has_env_map;
+uniform int env_background_on;
+uniform float env_intensity;
+uniform float env_rot_rad;
+uniform float env_max_mip;
+uniform vec4 uv_mat[5];
+uniform vec2 uv_off[5];
 uniform float normal_scale;
 uniform float occlusion_strength;
 uniform int alpha_mode;
@@ -41,6 +49,34 @@ const float PI = 3.14159265359;
 vec3 safe_normalize(vec3 x, vec3 fallback) {
     float len2 = dot(x, x);
     return len2 > 1e-12 ? x * inversesqrt(len2) : fallback;
+}
+
+vec2 transform_uv(vec2 uv, int slot) {
+    vec4 m = uv_mat[slot];
+    vec2 t = uv_off[slot];
+    return vec2(m.x * uv.x + m.y * uv.y + t.x, m.z * uv.x + m.w * uv.y + t.y);
+}
+
+vec2 env_dir_uv(vec3 dir) {
+    float phi = atan(dir.y, dir.x) - env_rot_rad;
+    return vec2(fract(phi / (2.0 * PI) + 0.5), acos(clamp(dir.z, -1.0, 1.0)) / PI);
+}
+
+vec3 sample_env_lod(vec3 dir, float lod) {
+    return max(textureLod(env_map, env_dir_uv(dir), lod).rgb * env_intensity, vec3(0.0));
+}
+
+vec3 sample_env_irradiance(vec3 n) {
+    float irr_lod = max(env_max_mip - 2.0, 0.0);
+    vec3 up_ref = abs(n.z) > 0.92 ? vec3(1.0, 0.0, 0.0) : vec3(0.0, 0.0, 1.0);
+    vec3 t1 = safe_normalize(cross(up_ref, n), vec3(1.0, 0.0, 0.0));
+    vec3 t2 = cross(n, t1);
+    vec3 sum = sample_env_lod(n, irr_lod) * 0.36;
+    sum += sample_env_lod(safe_normalize(n + t1, n), irr_lod) * 0.16;
+    sum += sample_env_lod(safe_normalize(n - t1, n), irr_lod) * 0.16;
+    sum += sample_env_lod(safe_normalize(n + t2, n), irr_lod) * 0.16;
+    sum += sample_env_lod(safe_normalize(n - t2, n), irr_lod) * 0.16;
+    return sum;
 }
 
 vec3 srgb_to_linear(vec3 c) {
@@ -208,43 +244,52 @@ vec3 aces_filmic(vec3 x) {
 
 void main() {
     float lit = visibility();
-    vec4 base_sample = tex_flags.x != 0 ? texture(base_color_map, tex_uv) : vec4(1.0);
+    vec2 uv_base = transform_uv(tex_uv, 0);
+    vec2 uv_mr = transform_uv(tex_uv, 1);
+    vec2 uv_norm = transform_uv(tex_uv, 2);
+    vec2 uv_em = transform_uv(tex_uv, 3);
+    vec2 uv_occ = transform_uv(tex_uv, 4);
+
+    vec4 base_sample = tex_flags.x != 0 ? texture(base_color_map, uv_base) : vec4(1.0);
     float frag_alpha = clamp(base_alpha * base_sample.a, 0.0, 1.0);
     vec3 n = safe_normalize(world_normal, vec3(0.0, 0.0, 1.0));
     if (tex_flags.z != 0) {
-        vec3 map_rgb = texture(normal_map, tex_uv).rgb;
+        vec3 map_rgb = texture(normal_map, uv_norm).rgb;
         vec3 map_ts = vec3(map_rgb.x * 2.0 - 1.0, -(map_rgb.y * 2.0 - 1.0), map_rgb.z * 2.0 - 1.0);
-        n = perturb_normal_cotangent(n, world_pos, tex_uv, map_ts, normal_scale);
+        n = perturb_normal_cotangent(n, world_pos, uv_norm, map_ts, normal_scale);
     }
     if (mirror_pass && (world_pos.z < plane_z + .002 || reflectivity > 0.0)) discard;
     if (alpha_mode == 1 && frag_alpha < alpha_cutoff) discard;
 
     float ao = 1.0;
     if (has_occlusion_map != 0) {
-        float raw_ao = texture(occlusion_map, tex_uv).r;
+        float raw_ao = texture(occlusion_map, uv_occ).r;
         ao = clamp(1.0 + occlusion_strength * (raw_ao - 1.0), 0.0, 1.0);
     }
     vec3 v = safe_normalize(eye - world_pos, n);
     vec3 tex_base = tex_flags.x != 0 ? srgb_to_linear(base_sample.rgb) : vec3(1.0);
     vec3 mat_props = material;
     if (tex_flags.y != 0) {
-        vec4 mr_sample = texture(metallic_roughness_map, tex_uv);
+        vec4 mr_sample = texture(metallic_roughness_map, uv_mr);
         mat_props.x = clamp(mat_props.x * mr_sample.g, 0.0, 1.0);
         mat_props.y = clamp(mat_props.y * mr_sample.b, 0.0, 1.0);
     }
-    vec3 emissive_term = emissive_rgb * (tex_flags.w != 0 ? srgb_to_linear(texture(emissive_map, tex_uv).rgb) : vec3(1.0));
+    vec3 emissive_term = emissive_rgb * (tex_flags.w != 0 ? srgb_to_linear(texture(emissive_map, uv_em).rgb) : vec3(1.0));
     float variation = mat_props.z * (.55 * (grain(world_pos * 2.5) - .5) + .38 * (grain(world_pos * 18.0) - .5));
     vec3 base = max(albedo * tex_base * (1.0 + variation), vec3(0.0));
 
     vec3 rgb;
     if (!pbr_enabled) {
         float nl = max(dot(n, light_dir), 0.0);
-        vec3 sky = mix(vec3(.50, .43, .39), vec3(.81, .94, 1.13), .5 + .5 * n.z);
+        vec3 sky = has_env_map != 0
+            ? sample_env_irradiance(n)
+            : mix(vec3(.50, .43, .39), vec3(.81, .94, 1.13), .5 + .5 * n.z);
         vec3 half_angle = safe_normalize(light_dir + v, n);
         float shine = pow(max(dot(n, half_angle), 0.0), mix(170.0, 5.0, mat_props.x * mat_props.x));
         vec3 spec = mix(vec3(.055), base, mat_props.y) * (1.0 - .72 * mat_props.x) * shine;
         float rim = pow(clamp(1.0 - max(dot(n, v), 0.0), 0.0, 1.0), 3.0);
-        vec3 radiance = (ambient * ao) * sky * base + lit * power * light_color * (base * nl + spec * nl * 2.8);
+        float amb_weight = has_env_map != 0 ? 1.0 : ambient;
+        vec3 radiance = (amb_weight * ao) * sky * base + lit * power * light_color * (base * nl + spec * nl * 2.8);
         radiance += mat_props.y * (.08 + .28 * rim) * ao * sky * base;
         radiance += emissive_term;
         rgb = pow(1.0 - exp(-max(radiance, vec3(0.0))), vec3(1.0 / 2.2));
@@ -274,18 +319,29 @@ void main() {
         vec3 radiance = evaluate_pbr_light(n, v, light_dir, light_color * power * lit, base, roughness, metallic, clearcoat);
         radiance += evaluate_pbr_light(n, v, fill_dir, fill_color * fill_power, base, roughness, metallic, clearcoat);
 
-        // Studio IBL specular & diffuse ambient
+        // HDR equirectangular IBL (when env_map is active) or procedural studio softbox IBL
         vec3 f0 = mix(vec3(0.04), base, metallic);
         vec3 f_ibl = fresnel_schlick_roughness(ndv, f0, roughness);
         vec3 kd_ibl = (vec3(1.0) - f_ibl) * (1.0 - metallic);
-        vec3 irr_env = mix(horizon * 0.22, horizon * 0.65 + fill_color * 0.28, 0.5 + 0.5 * n.z);
-        vec3 spec_env = sample_studio_ibl(r, roughness, light_dir, light_color, fill_dir, fill_color);
-        vec3 ibl = (kd_ibl * base * irr_env + f_ibl * spec_env) * max(ambient, 0.12);
-
-        if (clearcoat > 0.001) {
-            vec3 coat_f = fresnel_schlick_roughness(ndv, vec3(0.04), 0.08) * clearcoat;
-            vec3 coat_env = sample_studio_ibl(r, 0.08, light_dir, light_color, fill_dir, fill_color);
-            ibl = ibl * (1.0 - coat_f) + coat_f * coat_env * max(ambient * 1.35, 0.25);
+        vec3 ibl;
+        if (has_env_map != 0) {
+            vec3 irr_env = sample_env_irradiance(n);
+            vec3 spec_env = sample_env_lod(r, roughness * env_max_mip);
+            ibl = kd_ibl * base * irr_env + f_ibl * spec_env;
+            if (clearcoat > 0.001) {
+                vec3 coat_f = fresnel_schlick_roughness(ndv, vec3(0.04), 0.08) * clearcoat;
+                vec3 coat_env = sample_env_lod(r, 0.08 * env_max_mip);
+                ibl = ibl * (1.0 - coat_f) + coat_f * coat_env;
+            }
+        } else {
+            vec3 irr_env = mix(horizon * 0.22, horizon * 0.65 + fill_color * 0.28, 0.5 + 0.5 * n.z);
+            vec3 spec_env = sample_studio_ibl(r, roughness, light_dir, light_color, fill_dir, fill_color);
+            ibl = (kd_ibl * base * irr_env + f_ibl * spec_env) * max(ambient, 0.12);
+            if (clearcoat > 0.001) {
+                vec3 coat_f = fresnel_schlick_roughness(ndv, vec3(0.04), 0.08) * clearcoat;
+                vec3 coat_env = sample_studio_ibl(r, 0.08, light_dir, light_color, fill_dir, fill_color);
+                ibl = ibl * (1.0 - coat_f) + coat_f * coat_env * max(ambient * 1.35, 0.25);
+            }
         }
 
         radiance += ibl * ao + emissive_term;
@@ -293,7 +349,14 @@ void main() {
         rgb = pow(mapped, vec3(1.0 / 2.2));
     }
 
-    rgb = mix(horizon, rgb, exp(-fog_density * length(eye - world_pos)));
+    vec3 fog_color = horizon;
+    if (has_env_map != 0 && env_background_on != 0 && fog_density > 0.0) {
+        vec3 fog_hdr = sample_env_lod(-v, max(env_max_mip * 0.35, 0.0));
+        fog_color = pbr_enabled
+            ? pow(aces_filmic(fog_hdr * exposure), vec3(1.0 / 2.2))
+            : pow(1.0 - exp(-fog_hdr * exposure), vec3(1.0 / 2.2));
+    }
+    rgb = mix(fog_color, rgb, exp(-fog_density * length(eye - world_pos)));
     if (!mirror_pass && mirror_enabled && reflectivity > 0.0) {
         vec2 pos = world_pos.xy;
         float d = length(eye - world_pos);

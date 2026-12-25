@@ -10,7 +10,13 @@ from unittest.mock import patch
 
 import numpy as np
 
+import zlib
 from ashen_core import (
+    EnvironmentMap,
+    UVTransform,
+    load_environment,
+    load_exr,
+    load_hdr,
     Camera,
     Material,
     Mesh,
@@ -285,6 +291,144 @@ class ParserHardeningTests(unittest.TestCase):
                 }, pos + pbytes))
                 with self.assertRaises(ValueError):
                     load_glb(bad_glb)
+
+
+    def test_hdr_and_exr_malformed_and_bomb_rejection(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            # 1) Malformed Radiance HDR files
+            bad_hdrs = [
+                b"#?RADIANCE\nFORMAT=32-bit_rle_xyze\n\n-Y 4 +X 4\n" + bytes(64),
+                b"#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y 5000 +X 5000\n" + bytes(64),
+                b"#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y 1 +X 8\n\x02\x02\x00\x08\x00" + bytes(32),  # code==0 RLE zero-run bomb
+                b"#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y 1 +X 8\n\x02\x02\x00\x08\x90\xff" + bytes(32),  # run=16 > width=8
+                b"#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y 2 +X 4\n" + bytes(12),  # truncated flat RGBE
+            ]
+            for idx, payload in enumerate(bad_hdrs):
+                p = tdir / f"bad_{idx}.hdr"
+                p.write_bytes(payload)
+                with self.assertRaises(ValueError):
+                    load_hdr(p)
+
+            # 2) Malformed OpenEXR files (bad magic, tiled/deep/multipart flags, oversized window, zlib bomb, NaN, negative)
+            for flags in (0x200, 0x800, 0x1000):
+                p = tdir / f"bad_flags_{flags}.exr"
+                p.write_bytes(struct.pack("<II", 20000630, 2 | flags) + bytes(40))
+                with self.assertRaises(ValueError):
+                    load_exr(p)
+
+            def _raw_exr_bytes(w: int, h: int, comp: int, ch_name: str, pix_type: int, blk_payload: bytes) -> bytes:
+                hdr = bytearray(struct.pack("<II", 20000630, 2))
+                ch = ch_name.encode("ascii") + b"\x00" + struct.pack("<iB3xii", pix_type, 0, 1, 1) + b"\x00"
+                for nm, tp, pl in (
+                    ("channels", "chlist", ch),
+                    ("compression", "compression", bytes([comp])),
+                    ("dataWindow", "box2i", struct.pack("<iiii", 0, 0, w - 1, h - 1)),
+                ):
+                    hdr.extend(nm.encode("ascii") + b"\x00" + tp.encode("ascii") + b"\x00" + struct.pack("<i", len(pl)) + pl)
+                hdr.append(0)
+                off = len(hdr) + 8
+                return bytes(hdr) + struct.pack("<Q", off) + struct.pack("<ii", 0, len(blk_payload)) + blk_payload
+
+            # Oversized dataWindow (5000x5000)
+            p_big = tdir / "big.exr"
+            p_big.write_bytes(_raw_exr_bytes(5000, 5000, 0, "Y", 1, bytes(16)))
+            with self.assertRaises(ValueError):
+                load_exr(p_big)
+
+            # Zlib expansion bomb (packed < raw_size, but decompresses to 10x raw_size)
+            bomb_z = zlib.compress(bytes(400), level=9)
+            p_bomb = tdir / "bomb.exr"
+            p_bomb.write_bytes(_raw_exr_bytes(16, 1, 2, "Y", 1, bomb_z))
+            with self.assertRaises(ValueError):
+                load_exr(p_bomb)
+
+            # NaN pixel in uncompressed FLOAT Y channel
+            nan_blk = np.array([float("nan"), 1.0], dtype="<f4").tobytes()
+            p_nan = tdir / "nan.exr"
+            p_nan.write_bytes(_raw_exr_bytes(2, 1, 0, "Y", 2, nan_blk))
+            with self.assertRaises(ValueError):
+                load_exr(p_nan)
+
+            # Strongly negative (-5.0) radiance in FLOAT Y channel
+            neg_blk = np.array([-5.0, 1.0], dtype="<f4").tobytes()
+            p_neg = tdir / "neg.exr"
+            p_neg.write_bytes(_raw_exr_bytes(2, 1, 0, "Y", 2, neg_blk))
+            with self.assertRaises(ValueError):
+                load_exr(p_neg)
+
+            # Unsupported file extension / header in load_environment
+            p_txt = tdir / "unknown.bin"
+            p_txt.write_bytes(b"not an hdr or exr environment file")
+            with self.assertRaises(ValueError):
+                load_environment(p_txt)
+
+    def test_uv_transform_and_scene_env_validation_guards(self):
+        for bad_kwargs in (
+            {"rotation": True},
+            {"rotation": float("nan")},
+            {"offset": (True, 0.0)},
+            {"offset": (0.0, float("inf"))},
+            {"offset": (1.0, 2.0, 3.0)},
+            {"scale": "1,1"},
+        ):
+            with self.assertRaises(ValueError):
+                UVTransform(**bad_kwargs)
+
+        with self.assertRaises(ValueError):
+            EnvironmentMap.from_array(np.array([[[-0.5, 0.0, 0.0]]], dtype=np.float32))
+        with self.assertRaises(ValueError):
+            EnvironmentMap.from_array(np.array([[[float("nan"), 0.0, 0.0]]], dtype=np.float32))
+        with self.assertRaises(TypeError):
+            Material("#ffffff", uv_transform="not_a_transform")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            pos = np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], dtype=np.float32).tobytes()
+            buf = io.BytesIO()
+            from PIL import Image as _PILImage
+            _PILImage.new("RGB", (2, 2), (255, 255, 255)).save(buf, format="PNG")
+            pbytes = buf.getvalue()
+            for bad_ext in (
+                "not_a_dict",
+                {"offset": [1.0]},
+                {"scale": [1.0, 2.0, 3.0]},
+                {"rotation": True},
+                {"texCoord": -1},
+                {"texCoord": True},
+            ):
+                bad_glb = Path(tmp) / "bad_khr_uv.glb"
+                bad_glb.write_bytes(_pack_glb({
+                    "asset": {"version": "2.0"},
+                    "scene": 0, "scenes": [{"nodes": [0]}], "nodes": [{"mesh": 0}],
+                    "images": [{"bufferView": 1, "mimeType": "image/png"}],
+                    "textures": [{"source": 0}],
+                    "materials": [{
+                        "pbrMetallicRoughness": {
+                            "baseColorTexture": {"index": 0, "extensions": {"KHR_texture_transform": bad_ext}}
+                        }
+                    }],
+                    "meshes": [{"primitives": [{"attributes": {"POSITION": 0}, "material": 0}]}],
+                    "bufferViews": [
+                        {"buffer": 0, "byteOffset": 0, "byteLength": len(pos)},
+                        {"buffer": 0, "byteOffset": len(pos), "byteLength": len(pbytes)},
+                    ],
+                    "accessors": [{"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3"}],
+                }, pos + pbytes))
+                with self.assertRaises(ValueError):
+                    load_glb(bad_glb)
+
+        with Renderer(64, 48, shadow_size=128, samples=1) as r:
+            cam = Camera.look_at((0.0, -3.0, 1.0), (0.0, 0.0, 0.0))
+            with self.assertRaises(TypeError):
+                r.render(Scene(env_map="bad"), cam)
+            with self.assertRaises(ValueError):
+                r.render(Scene(env_intensity=-0.1), cam)
+            with self.assertRaises(ValueError):
+                r.render(Scene(env_intensity=True), cam)
+            with self.assertRaises(ValueError):
+                r.render(Scene(env_rotation=float("nan")), cam)
+            with self.assertRaises(ValueError):
+                r.render(Scene(env_background="yes"), cam)
 
 
 class RendererAndPipelineHardeningTests(unittest.TestCase):

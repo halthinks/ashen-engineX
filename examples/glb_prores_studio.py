@@ -35,10 +35,45 @@ from ashen_core import (
     Sun,
     box,
     cylinder,
+    load_environment,
     load_glb,
     render_video,
     save_png,
 )
+
+
+
+def write_demo_studio_hdr(dest: Path, width: int = 256, height: int = 128) -> Path:
+    """Write a Radiance RGBE (.hdr) equirectangular 3-point softbox HDR studio map."""
+    v = (np.arange(height, dtype=np.float32) + 0.5) / height
+    u = (np.arange(width, dtype=np.float32) + 0.5) / width
+    theta = v[:, None] * math.pi
+    phi = (u[None, :] - 0.5) * (2.0 * math.pi)
+    dx = np.sin(theta) * np.cos(phi)
+    dy = np.sin(theta) * np.sin(phi)
+    dz = np.broadcast_to(np.cos(theta), (height, width))
+
+    # Subtle dark studio cyclorama gradient + warm key softbox + cool cyan rim softbox
+    sky_t = np.clip(0.5 + 0.5 * dz, 0.0, 1.0)
+    rgb = np.stack((0.03 + 0.05 * sky_t, 0.04 + 0.07 * sky_t, 0.06 + 0.10 * sky_t), axis=-1)
+    key_dot = np.maximum(-0.55 * dx - 0.50 * dy + 0.67 * dz, 0.0)
+    rim_dot = np.maximum(0.62 * dx + 0.52 * dy + 0.58 * dz, 0.0)
+    top_dot = np.maximum(dz, 0.0)
+    rgb += (key_dot[:, :, None] ** 18.0) * np.array([7.5, 5.8, 4.0], dtype=np.float32)
+    rgb += (rim_dot[:, :, None] ** 14.0) * np.array([0.8, 2.8, 5.2], dtype=np.float32)
+    rgb += (top_dot[:, :, None] ** 24.0) * np.array([2.2, 2.5, 3.0], dtype=np.float32)
+
+    max_c = np.max(rgb, axis=-1)
+    mant, exp = np.frexp(np.where(max_c > 1e-32, max_c, 1.0))
+    scale = np.where(max_c > 1e-32, mant * 256.0 / np.where(max_c > 1e-32, max_c, 1.0), 0.0)
+    rgbe = np.zeros((height, width, 4), dtype=np.uint8)
+    rgbe[:, :, :3] = np.clip(rgb * scale[:, :, None], 0, 255).astype(np.uint8)
+    rgbe[:, :, 3] = np.where(max_c > 1e-32, np.clip(exp + 128, 1, 255), 0).astype(np.uint8)
+
+    header = f"#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y {height} +X {width}\n".encode("ascii")
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    dest.write_bytes(header + rgbe.tobytes())
+    return dest
 
 
 def _png_bytes(arr: np.ndarray, mode: str) -> bytes:
@@ -216,10 +251,10 @@ def write_demo_textured_glb(dest: Path) -> Path:
             {
                 "name": "FlutedBronzeCore",
                 "pbrMetallicRoughness": {
-                    "baseColorTexture": {"index": 0},
+                    "baseColorTexture": {"index": 0, "extensions": {"KHR_texture_transform": {"scale": [2.0, 1.0], "offset": [0.125, 0.0]}}},
                     "metallicRoughnessTexture": {"index": 1},
                 },
-                "normalTexture": {"index": 2, "scale": 1.0},
+                "normalTexture": {"index": 2, "scale": 1.0, "extensions": {"KHR_texture_transform": {"scale": [2.0, 1.0], "offset": [0.125, 0.0]}}},
                 "occlusionTexture": {"index": 3, "strength": 0.95},
                 "alphaMode": "OPAQUE",
             },
@@ -271,8 +306,9 @@ def write_demo_textured_glb(dest: Path) -> Path:
     return dest
 
 
-def build_scene_from_glb(glb_path: Path) -> tuple[Scene, list]:
+def build_scene_from_glb(glb_path: Path, env_path: Path | None = None, *, env_intensity: float = 1.0, env_rotation: float = 0.0, env_background: bool = True) -> tuple[Scene, list]:
     parts = load_glb(glb_path, scale=1.0, center=False, y_up_to_z_up=True)
+    env_map = load_environment(env_path) if env_path is not None else None
     scene = Scene(
         sun=Sun(direction=(-0.58, -0.50, 0.64), power=3.4, color=(1.0, 0.88, 0.72)),
         ambient=0.44,
@@ -284,6 +320,10 @@ def build_scene_from_glb(glb_path: Path) -> tuple[Scene, list]:
         exposure=1.18,
         fill_color=(0.28, 0.68, 0.96),
         fill_power=0.85,
+        env_map=env_map,
+        env_intensity=env_intensity,
+        env_rotation=env_rotation,
+        env_background=env_background,
     )
     floor_mat = Material("#0b0f14", roughness=0.14, metallic=0.12, grain=0.08, reflection=0.68, clearcoat=0.65)
     plinth_mat = Material("#141a22", roughness=0.28, metallic=0.35, grain=0.10, clearcoat=0.55)
@@ -296,6 +336,10 @@ def build_scene_from_glb(glb_path: Path) -> tuple[Scene, list]:
 def main() -> None:
     ap = argparse.ArgumentParser(description="Stream a textured glTF 2.0 (.glb) PBR studio shot directly to 10-bit ProRes 422 (.mov)")
     ap.add_argument("--glb", type=Path, default=None, help="Path to input .glb (generates a demo multi-texture .glb if omitted)")
+    ap.add_argument("--env", type=Path, default=None, help="Optional .hdr or .exr equirectangular environment map (generates a studio .hdr dome if omitted)")
+    ap.add_argument("--env-intensity", type=float, default=1.0, help="HDR environment radiance multiplier")
+    ap.add_argument("--env-rotation", type=float, default=0.0, help="HDR environment azimuth rotation in degrees")
+    ap.add_argument("--no-env-background", action="store_true", help="Light PBR surfaces with HDR IBL while keeping procedural sky background")
     ap.add_argument("--out", type=Path, default=Path("studio_prores_out"), help="Output directory")
     ap.add_argument("--codec", default="prores", choices=("prores", "hevc", "hevc_nvenc", "h264", "h264_nvenc"))
     ap.add_argument("--width", type=int, default=1920)
@@ -317,7 +361,14 @@ def main() -> None:
 
     args.out.mkdir(parents=True, exist_ok=True)
     glb_path = args.glb if args.glb is not None else write_demo_textured_glb(args.out / "studio_chronometer.glb")
-    scene, _ = build_scene_from_glb(glb_path)
+    env_path = args.env if args.env is not None else write_demo_studio_hdr(args.out / "studio_dome.hdr")
+    scene, _ = build_scene_from_glb(
+        glb_path,
+        env_path,
+        env_intensity=args.env_intensity,
+        env_rotation=args.env_rotation,
+        env_background=not args.no_env_background,
+    )
 
     total_frames = max(1, int(round(args.fps * args.seconds)))
     duration = max(args.seconds, 1.0 / args.fps)
