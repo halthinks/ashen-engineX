@@ -1,6 +1,6 @@
 # Help the visitor direct a film
 
-> **Upstream baseline note:** This onboarding guide covers the upstream Windows `0.1.0rc6` assistant workflow (12 baseline tests). For `ashen-engineX 0.2.0` headless Linux EGL, PBR shaders, 3D mesh loaders, and MP4 streaming, see [LINUX.md](LINUX.md) and [Ashen Core/API.md](Ashen%20Core/API.md).
+> **Upstream baseline note:** This onboarding guide covers the upstream Windows `0.1.0rc6` assistant workflow (12 baseline tests). For `ashen-engineX 0.2.1` headless Linux EGL, PBR shaders, 3D mesh loaders, and MP4 streaming, see [LINUX.md](LINUX.md) and [Ashen Core/API.md](Ashen%20Core/API.md).
 
 Speak their language from the first reply through permissions, progress, problems and edits. Ask one question at a time and wait. Handle routine details within permission. Answer questions without starting work. Keep logs private and explain code on request.
 
