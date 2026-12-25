@@ -1,4 +1,4 @@
-# Added in 2026 by halthinks (ashen-engineX 0.2.1): hardened OBJ, STL, binary glTF 2.0 (GLB + KHR_texture_transform), and HDR (.hdr / .exr) loaders.
+# Added in 2026 by halthinks (ashen-engineX 0.2.2): hardened OBJ, STL, binary glTF 2.0 (GLB + TEXCOORD_1 + KHR_texture_transform + KHR_materials_clearcoat + KHR_materials_emissive_strength), and HDR (.hdr / .exr) loaders.
 """Native 3D mesh and HDR environment map loaders for Ashen Core (OBJ, STL, GLB, HDR, EXR)."""
 from __future__ import annotations
 
@@ -36,6 +36,11 @@ MAX_GLTF_ACCESSOR_ELEMENTS = 10_000_000
 MAX_GLTF_DEPTH = 64
 MAX_GLTF_VISITS = 100_000
 _ALLOWED_GLTF_IMAGE_FORMATS = frozenset({"PNG", "JPEG", "WEBP", "BMP", "TGA"})
+SUPPORTED_GLTF_EXTENSIONS = frozenset({
+    "KHR_texture_transform",
+    "KHR_materials_clearcoat",
+    "KHR_materials_emissive_strength",
+})
 
 _EXR_MAGIC = 20000630
 _EXR_UNSUPPORTED_FLAGS = 0x200 | 0x800 | 0x1000  # tiled | deep | multipart
@@ -419,6 +424,7 @@ def _mesh_from_indexed(
     normals: np.ndarray | None = None,
     *,
     uvs: np.ndarray | None = None,
+    uvs1: np.ndarray | None = None,
     scale: float = 1.0,
     center: bool = False,
 ) -> Mesh:
@@ -446,6 +452,14 @@ def _mesh_from_indexed(
         if not np.all(np.isfinite(uv_src)):
             raise ValueError("uvs contain non-finite (NaN/Inf) values")
 
+    uv1_src = None
+    if uvs1 is not None:
+        uv1_src = np.asarray(uvs1, dtype=np.float32)
+        if uv1_src.ndim != 2 or uv1_src.shape != (len(pos), 2):
+            raise ValueError(f"uvs1 shape {uv1_src.shape} must be ({len(pos)}, 2)")
+        if not np.all(np.isfinite(uv1_src)):
+            raise ValueError("uvs1 contain non-finite (NaN/Inf) values")
+
     if center:
         lo, hi = pos.min(axis=0), pos.max(axis=0)
         pos = pos - 0.5 * (lo + hi)
@@ -468,6 +482,7 @@ def _mesh_from_indexed(
         tri_pos = pos[idx]
         nrm = nrm_src[idx] if nrm_src is not None else None
         tri_uv = uv_src[idx] if uv_src is not None else None
+        tri_uv1 = uv1_src[idx] if uv1_src is not None else None
     else:
         if len(pos) % 3 != 0:
             raise ValueError("unindexed triangle positions must be divisible by 3")
@@ -476,6 +491,7 @@ def _mesh_from_indexed(
         tri_pos = pos
         nrm = nrm_src
         tri_uv = uv_src
+        tri_uv1 = uv1_src
 
     if nrm is None:
         tris = tri_pos.reshape(-1, 3, 3).astype(np.float64)
@@ -491,6 +507,8 @@ def _mesh_from_indexed(
             tri_pos = tris_f32.reshape(-1, 3)
             if tri_uv is not None:
                 tri_uv = tri_uv.reshape(-1, 3, 2)[valid].reshape(-1, 2)
+            if tri_uv1 is not None:
+                tri_uv1 = tri_uv1.reshape(-1, 3, 2)[valid].reshape(-1, 2)
         face_n = (face_n / lengths).astype(np.float32)
         nrm = np.repeat(face_n, 3, axis=0)
     else:
@@ -506,6 +524,7 @@ def _mesh_from_indexed(
         tri_pos.astype(np.float32),
         nrm.astype(np.float32),
         tri_uv.astype(np.float32) if tri_uv is not None else None,
+        tri_uv1.astype(np.float32) if tri_uv1 is not None else None,
     )
 
 
@@ -745,12 +764,12 @@ def _load_gltf_indices(gltf: dict, bin_blob: bytes, accessor_index: int) -> np.n
     return _gltf_accessor_array(gltf, bin_blob, accessor_index)
 
 
-def _load_gltf_uvs(gltf: dict, bin_blob: bytes, accessor_index: int) -> np.ndarray:
+def _load_gltf_uvs(gltf: dict, bin_blob: bytes, accessor_index: int, attr_name: str = "TEXCOORD_0") -> np.ndarray:
     acc = _require_index(gltf.get("accessors", []), accessor_index, "accessors")
     comp_type = acc.get("componentType")
     if acc.get("type") != "VEC2" or comp_type not in _GLTF_UV_TYPES:
         raise ValueError(
-            f"GLB TEXCOORD_0 accessor must be VEC2 float/uint8/uint16, got type={acc.get('type')!r} componentType={comp_type!r}"
+            f"GLB {attr_name} accessor must be VEC2 float/uint8/uint16, got type={acc.get('type')!r} componentType={comp_type!r}"
         )
     arr = _gltf_accessor_array(gltf, bin_blob, accessor_index).astype(np.float32)
     if comp_type == 5121:
@@ -758,7 +777,7 @@ def _load_gltf_uvs(gltf: dict, bin_blob: bytes, accessor_index: int) -> np.ndarr
     elif comp_type == 5123:
         arr = arr * (1.0 / 65535.0)
     if not np.all(np.isfinite(arr)):
-        raise ValueError("GLB TEXCOORD_0 contains non-finite values")
+        raise ValueError(f"GLB {attr_name} contains non-finite values")
     return arr
 
 
@@ -881,6 +900,18 @@ def load_glb(path: str | Path, *, scale: float = 1.0, center: bool = False, y_up
         raise ValueError(f"GLB missing JSON chunk: {path}")
     bin_bytes = b"" if bin_blob is None else bin_blob
 
+    if "extensionsUsed" in gltf:
+        ext_used = gltf["extensionsUsed"]
+        if not isinstance(ext_used, list) or not all(isinstance(x, str) for x in ext_used):
+            raise ValueError("GLB extensionsUsed must be a list of strings")
+    if "extensionsRequired" in gltf:
+        ext_req = gltf["extensionsRequired"]
+        if not isinstance(ext_req, list) or not all(isinstance(x, str) for x in ext_req):
+            raise ValueError("GLB extensionsRequired must be a list of strings")
+        for req_name in ext_req:
+            if req_name not in SUPPORTED_GLTF_EXTENSIONS:
+                raise ValueError(f"Unsupported required glTF extension: {req_name!r}")
+
     materials_raw = gltf.get("materials", [])
     textures_raw = gltf.get("textures", [])
     images_raw = gltf.get("images", [])
@@ -926,9 +957,9 @@ def load_glb(path: str | Path, *, scale: float = 1.0, center: bool = False, y_up
         decoded_images[img_idx] = tmap
         return tmap
 
-    def _texture_for(tex_info, label: str) -> tuple[TextureMap | None, UVTransform | None]:
+    def _texture_for(tex_info, label: str) -> tuple[TextureMap | None, UVTransform | None, int]:
         if tex_info is None:
-            return None, None
+            return None, None, 0
         if not isinstance(tex_info, dict) or "index" not in tex_info:
             raise ValueError(f"GLB {label} must be an object with an index")
         tex_coord = tex_info.get("texCoord", 0)
@@ -938,11 +969,11 @@ def load_glb(path: str | Path, *, scale: float = 1.0, center: bool = False, y_up
         eff_tc = override_tc if override_tc is not None else tex_coord
         tex_def = _require_index(textures_raw, tex_info["index"], "textures")
         if "source" not in tex_def:
-            return None, None
+            return None, None, 0
         tmap = _image_for(tex_def["source"])
-        if eff_tc != 0:
-            return None, None
-        return tmap, uv_xf
+        if eff_tc not in (0, 1):
+            return None, None, 0
+        return tmap, uv_xf, eff_tc
 
     def _mat_for(idx) -> Material:
         if idx is None:
@@ -960,28 +991,25 @@ def load_glb(path: str | Path, *, scale: float = 1.0, center: bool = False, y_up
         pbr = m.get("pbrMetallicRoughness", {})
         if not isinstance(pbr, dict):
             raise ValueError("pbrMetallicRoughness must be an object")
-        base_tex, base_uv = _texture_for(pbr.get("baseColorTexture"), "baseColorTexture")
-        mr_tex, mr_uv = _texture_for(pbr.get("metallicRoughnessTexture"), "metallicRoughnessTexture")
+        base_tex, base_uv, base_tc = _texture_for(pbr.get("baseColorTexture"), "baseColorTexture")
+        mr_tex, mr_uv, mr_tc = _texture_for(pbr.get("metallicRoughnessTexture"), "metallicRoughnessTexture")
         norm_info = m.get("normalTexture")
-        norm_tex, norm_uv = _texture_for(norm_info, "normalTexture")
+        norm_tex, norm_uv, norm_tc = _texture_for(norm_info, "normalTexture")
         norm_scale = 1.0
         if norm_info is not None:
             raw_ns = norm_info.get("scale", 1.0)
             if isinstance(raw_ns, bool) or not isinstance(raw_ns, (int, float)) or not math.isfinite(float(raw_ns)) or float(raw_ns) < 0.0:
                 raise ValueError("normalTexture.scale must be finite and nonnegative")
             norm_scale = float(raw_ns)
-        em_tex, em_uv = _texture_for(m.get("emissiveTexture"), "emissiveTexture")
+        em_tex, em_uv, em_tc = _texture_for(m.get("emissiveTexture"), "emissiveTexture")
         occ_info = m.get("occlusionTexture")
-        occ_tex, occ_uv = _texture_for(occ_info, "occlusionTexture")
+        occ_tex, occ_uv, occ_tc = _texture_for(occ_info, "occlusionTexture")
         occ_strength = 1.0
         if occ_info is not None:
             raw_os = occ_info.get("strength", 1.0)
             if isinstance(raw_os, bool) or not isinstance(raw_os, (int, float)) or not math.isfinite(float(raw_os)) or not (0.0 <= float(raw_os) <= 1.0):
                 raise ValueError("occlusionTexture.strength must be finite and lie in [0, 1]")
             occ_strength = float(raw_os)
-
-        explicit_uvs = [u for u in (base_uv, mr_uv, norm_uv, em_uv, occ_uv) if u is not None]
-        shared_uv = explicit_uvs[0] if explicit_uvs and all(u == explicit_uvs[0] for u in explicit_uvs) else UVTransform()
 
         raw_alpha_mode = m.get("alphaMode", "OPAQUE")
         if not isinstance(raw_alpha_mode, str) or raw_alpha_mode not in ("OPAQUE", "MASK", "BLEND"):
@@ -1003,32 +1031,75 @@ def load_glb(path: str | Path, *, scale: float = 1.0, center: bool = False, y_up
             if isinstance(raw_a, bool) or not isinstance(raw_a, (int, float)) or not math.isfinite(float(raw_a)) or not (0.0 <= float(raw_a) <= 1.0):
                 raise ValueError("baseColorFactor alpha must be finite and lie in [0, 1]")
             alpha_val = float(raw_a)
-        metallic = float(pbr.get("metallicFactor", default_metal))
-        roughness = float(pbr.get("roughnessFactor", default_rough))
+        raw_metal = pbr.get("metallicFactor", default_metal)
+        raw_rough = pbr.get("roughnessFactor", default_rough)
+        if isinstance(raw_metal, bool) or not isinstance(raw_metal, (int, float)) or isinstance(raw_rough, bool) or not isinstance(raw_rough, (int, float)):
+            raise ValueError("metallicFactor and roughnessFactor must be finite numbers")
+        metallic = float(raw_metal)
+        roughness = float(raw_rough)
         emissive = m.get("emissiveFactor", [0.0, 0.0, 0.0])
-        if len(emissive) < 3 or not all(math.isfinite(float(c)) for c in emissive[:3]):
+        if not isinstance(emissive, (list, tuple)) or len(emissive) < 3 or any(isinstance(c, bool) or not isinstance(c, (int, float)) or not math.isfinite(float(c)) for c in emissive[:3]):
             raise ValueError("emissiveFactor must contain 3 finite numbers")
         if not (math.isfinite(metallic) and math.isfinite(roughness)):
             raise ValueError("metallicFactor and roughnessFactor must be finite")
         em_vals = [max(0.0, float(c)) for c in emissive[:3]]
         em_max = max(em_vals)
         em_hex = _rgb_float_to_hex([c / em_max for c in em_vals]) if em_max > 1e-4 else "#000000"
+
         coat = 0.0
-        ext = m.get("extensions", {})
-        if isinstance(ext, dict) and "KHR_materials_clearcoat" in ext:
-            cc = ext["KHR_materials_clearcoat"]
-            if not isinstance(cc, dict):
-                raise ValueError("KHR_materials_clearcoat must be an object")
-            coat = float(cc.get("clearcoatFactor", 0.0))
-            if not math.isfinite(coat):
-                raise ValueError("clearcoatFactor must be finite")
+        coat_rough = 0.08
+        cc_tex = cc_rough_tex = cc_norm_tex = None
+        cc_uv = cc_rough_uv = cc_norm_uv = None
+        cc_tc = cc_rough_tc = cc_norm_tc = 0
+        cc_norm_scale = 1.0
+        em_strength_mult = 1.0
+
+        if "extensions" in m:
+            ext = m["extensions"]
+            if not isinstance(ext, dict):
+                raise ValueError(f"GLB materials[{idx}].extensions must be an object")
+            if "KHR_materials_emissive_strength" in ext:
+                es = ext["KHR_materials_emissive_strength"]
+                if not isinstance(es, dict):
+                    raise ValueError("GLB KHR_materials_emissive_strength must be an object")
+                raw_es = es.get("emissiveStrength", 1.0)
+                if isinstance(raw_es, bool) or not isinstance(raw_es, (int, float)) or not math.isfinite(float(raw_es)) or float(raw_es) < 0.0:
+                    raise ValueError("GLB KHR_materials_emissive_strength.emissiveStrength must be finite and nonnegative")
+                em_strength_mult = float(raw_es)
+
+            if "KHR_materials_clearcoat" in ext:
+                cc = ext["KHR_materials_clearcoat"]
+                if not isinstance(cc, dict):
+                    raise ValueError("KHR_materials_clearcoat must be an object")
+                raw_cf = cc.get("clearcoatFactor", 0.0)
+                if isinstance(raw_cf, bool) or not isinstance(raw_cf, (int, float)) or not math.isfinite(float(raw_cf)) or not (0.0 <= float(raw_cf) <= 1.0):
+                    raise ValueError("GLB clearcoatFactor must be finite and lie in [0, 1]")
+                coat = float(raw_cf)
+                raw_crf = cc.get("clearcoatRoughnessFactor", 0.0)
+                if isinstance(raw_crf, bool) or not isinstance(raw_crf, (int, float)) or not math.isfinite(float(raw_crf)) or not (0.0 <= float(raw_crf) <= 1.0):
+                    raise ValueError("GLB clearcoatRoughnessFactor must be finite and lie in [0, 1]")
+                coat_rough = float(raw_crf)
+                cc_tex, cc_uv, cc_tc = _texture_for(cc.get("clearcoatTexture"), "clearcoatTexture")
+                cc_rough_tex, cc_rough_uv, cc_rough_tc = _texture_for(cc.get("clearcoatRoughnessTexture"), "clearcoatRoughnessTexture")
+                cc_norm_info = cc.get("clearcoatNormalTexture")
+                cc_norm_tex, cc_norm_uv, cc_norm_tc = _texture_for(cc_norm_info, "clearcoatNormalTexture")
+                if cc_norm_info is not None:
+                    raw_cns = cc_norm_info.get("scale", 1.0)
+                    if isinstance(raw_cns, bool) or not isinstance(raw_cns, (int, float)) or not math.isfinite(float(raw_cns)) or float(raw_cns) < 0.0:
+                        raise ValueError("clearcoatNormalTexture.scale must be finite and nonnegative")
+                    cc_norm_scale = float(raw_cns)
+
+        explicit_uvs = [u for u in (base_uv, mr_uv, norm_uv, em_uv, occ_uv, cc_uv, cc_rough_uv, cc_norm_uv) if u is not None]
+        shared_uv = explicit_uvs[0] if explicit_uvs and all(u == explicit_uvs[0] for u in explicit_uvs) else UVTransform()
+
         built = Material(
             _rgb_float_to_hex(base),
             roughness=max(0.0, min(1.0, roughness)),
             metallic=max(0.0, min(1.0, metallic)),
-            clearcoat=max(0.0, min(1.0, coat)),
+            clearcoat=coat,
+            clearcoat_roughness=coat_rough,
             emissive=em_hex,
-            emissive_strength=em_max,
+            emissive_strength=em_max * em_strength_mult,
             base_texture=base_tex,
             metallic_roughness_texture=mr_tex,
             normal_texture=norm_tex,
@@ -1036,6 +1107,10 @@ def load_glb(path: str | Path, *, scale: float = 1.0, center: bool = False, y_up
             normal_scale=norm_scale,
             occlusion_texture=occ_tex,
             occlusion_strength=occ_strength,
+            clearcoat_texture=cc_tex,
+            clearcoat_roughness_texture=cc_rough_tex,
+            clearcoat_normal_texture=cc_norm_tex,
+            clearcoat_normal_scale=cc_norm_scale,
             alpha=alpha_val,
             alpha_mode=raw_alpha_mode,
             alpha_cutoff=alpha_cutoff,
@@ -1045,6 +1120,17 @@ def load_glb(path: str | Path, *, scale: float = 1.0, center: bool = False, y_up
             normal_uv_transform=norm_uv if norm_tex is not None else None,
             emissive_uv_transform=em_uv if em_tex is not None else None,
             occlusion_uv_transform=occ_uv if occ_tex is not None else None,
+            clearcoat_uv_transform=cc_uv if cc_tex is not None else None,
+            clearcoat_roughness_uv_transform=cc_rough_uv if cc_rough_tex is not None else None,
+            clearcoat_normal_uv_transform=cc_norm_uv if cc_norm_tex is not None else None,
+            base_uv_set=base_tc if base_tex is not None else 0,
+            metallic_roughness_uv_set=mr_tc if mr_tex is not None else 0,
+            normal_uv_set=norm_tc if norm_tex is not None else 0,
+            emissive_uv_set=em_tc if em_tex is not None else 0,
+            occlusion_uv_set=occ_tc if occ_tex is not None else 0,
+            clearcoat_uv_set=cc_tc if cc_tex is not None else 0,
+            clearcoat_roughness_uv_set=cc_rough_tc if cc_rough_tex is not None else 0,
+            clearcoat_normal_uv_set=cc_norm_tc if cc_norm_tex is not None else 0,
         )
         decoded_materials[idx] = built
         return built
@@ -1060,7 +1146,7 @@ def load_glb(path: str | Path, *, scale: float = 1.0, center: bool = False, y_up
     meshes = gltf.get("meshes", [])
     if not isinstance(nodes, list) or not isinstance(meshes, list):
         raise ValueError("GLB nodes and meshes must be lists")
-    collected: list[tuple[np.ndarray, np.ndarray | None, np.ndarray | None, np.ndarray | None, Material]] = []
+    collected: list[tuple[np.ndarray, np.ndarray | None, np.ndarray | None, np.ndarray | None, np.ndarray | None, Material]] = []
     total_vertices = 0
     visiting: set[int] = set()
     visits = 0
@@ -1106,15 +1192,20 @@ def load_glb(path: str | Path, *, scale: float = 1.0, center: bool = False, y_up
                 nrm_w = (nrm @ inv_t.T).astype(np.float32)
             uv_w = None
             if "TEXCOORD_0" in attrs:
-                uv_w = _load_gltf_uvs(gltf, bin_bytes, attrs["TEXCOORD_0"])
+                uv_w = _load_gltf_uvs(gltf, bin_bytes, attrs["TEXCOORD_0"], "TEXCOORD_0")
                 if len(uv_w) != len(pos_w):
                     raise ValueError(f"GLB TEXCOORD_0 count {len(uv_w)} must match POSITION count {len(pos_w)}")
+            uv1_w = None
+            if "TEXCOORD_1" in attrs:
+                uv1_w = _load_gltf_uvs(gltf, bin_bytes, attrs["TEXCOORD_1"], "TEXCOORD_1")
+                if len(uv1_w) != len(pos_w):
+                    raise ValueError(f"GLB TEXCOORD_1 count {len(uv1_w)} must match POSITION count {len(pos_w)}")
             idx = _load_gltf_indices(gltf, bin_bytes, prim["indices"]) if "indices" in prim else None
             added = len(idx) if idx is not None else len(pos_w)
             total_vertices += added
             if total_vertices > MAX_MESH_VERTICES:
                 raise ValueError(f"GLB total expanded vertex count {total_vertices} exceeds limit {MAX_MESH_VERTICES}")
-            collected.append((pos_w, idx, nrm_w, uv_w, _mat_for(prim.get("material"))))
+            collected.append((pos_w, idx, nrm_w, uv_w, uv1_w, _mat_for(prim.get("material"))))
 
     def _visit(node_idx: int, parent_mat: np.ndarray, depth: int = 0) -> None:
         nonlocal visits
@@ -1171,7 +1262,7 @@ def load_glb(path: str | Path, *, scale: float = 1.0, center: bool = False, y_up
         shift = 0.5 * (all_p.min(axis=0) + all_p.max(axis=0))
 
     parts: list[tuple[Mesh, Material]] = []
-    for pos_w, idx, nrm_w, uv_w, mat in collected:
-        mesh = _mesh_from_indexed(pos_w - shift, idx, nrm_w, uvs=uv_w, scale=scale, center=False)
+    for pos_w, idx, nrm_w, uv_w, uv1_w, mat in collected:
+        mesh = _mesh_from_indexed(pos_w - shift, idx, nrm_w, uvs=uv_w, uvs1=uv1_w, scale=scale, center=False)
         parts.append((mesh, mat))
     return parts
