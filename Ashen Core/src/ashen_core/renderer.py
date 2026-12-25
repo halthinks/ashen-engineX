@@ -1,5 +1,5 @@
-# Modified in 2026 by halthinks (ashen-engineX 0.2.3) from Ashen Core 0.1.0rc6:
-# added headless Linux EGL/X11/OSMesa context selection, device_index, PBR/texture/UVTransform/EnvironmentMap/PunctualLight bindings, and matrix/lifecycle hardening.
+# Modified in 2026 by halthinks (ashen-engineX 0.2.4) from Ashen Core 0.1.0rc6:
+# added headless Linux EGL/X11/OSMesa context selection, device_index, VEC4 tangent attributes, KHR_materials_ior/transmission opaque-grab refraction, PBR/texture/UVTransform/EnvironmentMap/PunctualLight bindings, and matrix/lifecycle hardening.
 """Offscreen OpenGL pipeline. All targets belong to one Renderer."""
 from contextlib import ExitStack
 from importlib.resources import files
@@ -14,8 +14,8 @@ import numpy as np
 from .scene import MAX_PUNCTUAL_LIGHTS, Camera, EnvironmentMap, PunctualLight, Scene, TextureMap, unit, vector, view_matrix
 
 _VALID_BACKENDS = frozenset({"auto", "default", "egl", "x11", "osmesa", "wgl", "cgl", "headless"})
-_VERTEX_FORMAT = "3f 3f 2f 2f 3f 3f 1f 2f 3f"
-_VERTEX_ATTRS = ("point", "normal", "uv", "uv1", "pigment", "finish", "mirror", "coat", "glow")
+_VERTEX_FORMAT = "3f 3f 2f 2f 4f 3f 3f 1f 2f 3f"
+_VERTEX_ATTRS = ("point", "normal", "uv", "uv1", "tangent", "pigment", "finish", "mirror", "coat", "glow")
 _IDENTITY_UV_PACKED = (1.0, 0.0, 0.0, 1.0, 0.0, 0.0)
 
 
@@ -122,6 +122,21 @@ def _geometry_batches(scene):
         normals = normals / norms
         uvs = item.mesh.uvs if item.mesh.uvs is not None else np.zeros((len(pos), 2), dtype='f4')
         uvs1 = item.mesh.uvs1 if item.mesh.uvs1 is not None else np.zeros((len(pos), 2), dtype='f4')
+        if item.mesh.tangents is not None:
+            raw_tan = item.mesh.tangents.astype(float)
+            w_col = raw_tan[:, 3]
+            active_tan = np.abs(w_col) >= 0.5
+            tangents = np.zeros((len(pos), 4), dtype='f4')
+            if np.any(active_tan):
+                txyz = raw_tan[active_tan, :3] @ transform.T
+                tlens = np.linalg.norm(txyz, axis=1, keepdims=True)
+                if not np.isfinite(tlens).all() or np.any(tlens < 1e-12):
+                    raise ValueError("transformed mesh tangents must be finite and nonzero")
+                det_sign = -1.0 if float(np.linalg.det(transform)) < 0.0 else 1.0
+                tangents[active_tan, :3] = (txyz / tlens).astype('f4')
+                tangents[active_tan, 3] = (np.where(w_col[active_tan] < 0.0, -1.0, 1.0) * det_sign).astype('f4')
+        else:
+            tangents = np.zeros((len(pos), 4), dtype='f4')
         mat = item.material
         attrs = np.r_[
             mat.linear_rgb(),
@@ -133,10 +148,13 @@ def _geometry_batches(scene):
             mat.clearcoat_roughness,
             mat.emissive_linear_rgb(),
         ]
-        chunk = np.column_stack((pos, normals, uvs, uvs1, np.broadcast_to(attrs, (len(pos), 12)))).astype('f4')
+        chunk = np.column_stack((pos, normals, uvs, uvs1, tangents, np.broadcast_to(attrs, (len(pos), 12)))).astype('f4')
         mode_id = _ALPHA_MODE_IDS[mat.alpha_mode]
         eff_alpha = 1.0 if mode_id == 0 else float(mat.alpha)
         eff_cutoff = float(mat.alpha_cutoff) if mode_id == 1 else 0.0
+        trans_factor = float(mat.transmission)
+        ior_val = float(mat.ior)
+        f0_val = float(mat.dielectric_f0())
         slot_texs = (
             mat.base_texture,
             mat.metallic_roughness_texture,
@@ -146,6 +164,7 @@ def _geometry_batches(scene):
             mat.clearcoat_texture,
             mat.clearcoat_roughness_texture,
             mat.clearcoat_normal_texture,
+            mat.transmission_texture,
         )
         eff_uvs = mat.effective_uv_transforms()
         eff_sets = mat.effective_uv_sets()
@@ -165,10 +184,14 @@ def _geometry_batches(scene):
             mode_id,
             eff_alpha,
             eff_cutoff,
+            ior_val,
+            f0_val,
+            trans_factor,
             packed_uvs,
             active_uv_sets,
         )
-        if mode_id == 2:
+        is_transmissive = trans_factor > 0.0 and float(mat.metallic) < 1.0 and ior_val != 0.0
+        if mode_id == 2 or is_transmissive:
             centroid = pos.mean(axis=0).astype('f8')
             blend_items.append((chunk, tex_key, centroid))
         else:
@@ -184,9 +207,11 @@ def _geometry_batches(scene):
             pos_f4 = pos.astype('f4')
             uv_f4 = (uvs1 if mat.base_uv_set == 1 else uvs).astype('f4')
             base_packed = packed_uvs[0]
+            shadow_opacity = 1.0 - trans_factor * (1.0 - float(mat.metallic)) if ior_val != 0.0 else 1.0
             if mode_id == 0:
-                solid_casters.append(np.column_stack((pos_f4, uv_f4)))
-                caster_positions.append(pos_f4)
+                if shadow_opacity >= 0.35:
+                    solid_casters.append(np.column_stack((pos_f4, uv_f4)))
+                    caster_positions.append(pos_f4)
             elif mode_id == 1:
                 if mat.base_texture is None:
                     if eff_alpha >= eff_cutoff:
@@ -253,6 +278,8 @@ class Renderer:
         self.mirror_texture = None
         self.mirror_depth = None
         self.mirror_target = None
+        self.grab_texture = None
+        self.grab_target = None
         try:
             ctx, used_backend = _create_context(require=330, backend=backend, device_index=device_index)
             self.ctx = self._keep(ctx)
@@ -291,6 +318,7 @@ class Renderer:
         self._closed = True
         self._resources.close()
         self.mirror_target = self.mirror_texture = self.mirror_depth = None
+        self.grab_target = self.grab_texture = None
 
     def __enter__(self):
         return self
@@ -416,8 +444,8 @@ class Renderer:
             program = self.surface
 
             def _bind_state(tex_key):
-                slot_texs, norm_scale, cc_norm_scale, occ_strength, mode_id, eff_alpha, eff_cutoff, packed_uvs, active_uv_sets = tex_key
-                base_tm, mr_tm, norm_tm, em_tm, occ_tm, cc_tm, cc_rough_tm, cc_norm_tm = slot_texs
+                slot_texs, norm_scale, cc_norm_scale, occ_strength, mode_id, eff_alpha, eff_cutoff, ior_val, f0_val, trans_factor, packed_uvs, active_uv_sets = tex_key
+                base_tm, mr_tm, norm_tm, em_tm, occ_tm, cc_tm, cc_rough_tm, cc_norm_tm, trans_tm = slot_texs
                 gl_texs = tuple(get_gl_texture(tm) for tm in slot_texs)
                 flags = (
                     int(base_tm is not None),
@@ -431,10 +459,11 @@ class Renderer:
                     int(cc_norm_tm is not None),
                 )
                 has_occ = int(occ_tm is not None)
+                has_trans_tex = int(trans_tm is not None)
                 uv_mats = [p[:4] for p in packed_uvs]
                 uv_offs = [p[4:] for p in packed_uvs]
                 uv_sets = list(active_uv_sets)
-                return gl_texs, flags, coat_flags, has_occ, norm_scale, cc_norm_scale, occ_strength, mode_id, eff_alpha, eff_cutoff, uv_mats, uv_offs, uv_sets
+                return gl_texs, flags, coat_flags, has_occ, has_trans_tex, norm_scale, cc_norm_scale, occ_strength, mode_id, eff_alpha, eff_cutoff, ior_val, f0_val, trans_factor, uv_mats, uv_offs, uv_sets
 
             opaque_calls = []
             for vertices, tex_key in opaque_batches:
@@ -462,7 +491,8 @@ class Renderer:
                                 ("base_color_map", 3), ("metallic_roughness_map", 4),
                                 ("normal_map", 5), ("emissive_map", 6), ("occlusion_map", 7),
                                 ("env_map", 8), ("clearcoat_map", 9), ("clearcoat_roughness_map", 10),
-                                ("clearcoat_normal_map", 11),
+                                ("clearcoat_normal_map", 11), ("transmission_map", 12), ("scene_grab_map", 13),
+                                ("has_scene_grab", 0), ("grab_max_mip", 0.0),
                                 ("has_env_map", has_env), ("env_background_on", use_env_sky),
                                 ("env_intensity", env_intensity), ("env_rot_rad", env_rot_rad), ("env_max_mip", env_max_mip),
                                 ("punctual_light_count", len(punctual_lights))):
@@ -509,8 +539,12 @@ class Renderer:
             self.white_texture.use(9)
             self.white_texture.use(10)
             self.white_texture.use(11)
+            self.white_texture.use(12)
+            self.fallback_texture.use(13)
 
-            def _apply_call_uniforms(gl_texs, flags, coat_flags, has_occ, norm_scale, cc_norm_scale, occ_strength, mode_id, eff_alpha, eff_cutoff, uv_mats, uv_offs, uv_sets):
+            any_transmissive_blend = any(st[13] > 0.0 for _, _, st in prepared_blends)
+
+            def _apply_call_uniforms(gl_texs, flags, coat_flags, has_occ, has_trans_tex, norm_scale, cc_norm_scale, occ_strength, mode_id, eff_alpha, eff_cutoff, ior_val, f0_val, trans_factor, uv_mats, uv_offs, uv_sets):
                 gl_texs[0].use(3)
                 gl_texs[1].use(4)
                 gl_texs[2].use(5)
@@ -519,12 +553,15 @@ class Renderer:
                 gl_texs[5].use(9)
                 gl_texs[6].use(10)
                 gl_texs[7].use(11)
+                gl_texs[8].use(12)
                 if "tex_flags" in program:
                     program["tex_flags"].value = flags
                 if "coat_tex_flags" in program:
                     program["coat_tex_flags"].value = coat_flags
                 if "has_occlusion_map" in program:
                     program["has_occlusion_map"].value = has_occ
+                if "has_transmission_map" in program:
+                    program["has_transmission_map"].value = has_trans_tex
                 if "normal_scale" in program:
                     program["normal_scale"].value = norm_scale
                 if "clearcoat_normal_scale" in program:
@@ -537,6 +574,12 @@ class Renderer:
                     program["base_alpha"].value = eff_alpha
                 if "alpha_cutoff" in program:
                     program["alpha_cutoff"].value = eff_cutoff
+                if "ior_value" in program:
+                    program["ior_value"].value = ior_val
+                if "dielectric_f0" in program:
+                    program["dielectric_f0"].value = f0_val
+                if "transmission_factor" in program:
+                    program["transmission_factor"].value = trans_factor
                 if "uv_mat" in program:
                     program["uv_mat"].value = uv_mats
                 if "uv_off" in program:
@@ -577,20 +620,55 @@ class Renderer:
                     _matrix(program, "camera_matrix", matrix)
                     program["eye"].value = tuple(eye)
                     program["mirror_pass"].value = mirrored
+                    if "has_scene_grab" in program:
+                        program["has_scene_grab"].value = 0
                     for vao, *state in opaque_calls:
                         _apply_call_uniforms(*state)
                         vao.render()
                     if prepared_blends:
+                        if any_transmissive_blend and not mirrored:
+                            if self.grab_target is None:
+                                gtex = ctx.texture((self.width, self.height), 4)
+                                gfbo = None
+                                try:
+                                    gtex.repeat_x = gtex.repeat_y = False
+                                    gfbo = ctx.framebuffer([gtex])
+                                except BaseException:
+                                    if gfbo is not None:
+                                        gfbo.release()
+                                    gtex.release()
+                                    raise
+                                self.grab_texture = self._keep(gtex)
+                                self.grab_target = self._keep(gfbo)
+                            ctx.copy_framebuffer(self.grab_target, target)
+                            target.use()
+                            if self.width > 1 or self.height > 1:
+                                self.grab_texture.build_mipmaps()
+                                self.grab_texture.filter = (gl.LINEAR_MIPMAP_LINEAR, gl.LINEAR)
+                                grab_mip = float(int(math.floor(math.log2(max(self.width, self.height)))))
+                            else:
+                                self.grab_texture.filter = (gl.LINEAR, gl.LINEAR)
+                                grab_mip = 0.0
+                            self.grab_texture.use(13)
+                            if "has_scene_grab" in program:
+                                program["has_scene_grab"].value = 1
+                            if "grab_max_mip" in program:
+                                program["grab_max_mip"].value = grab_mip
                         eye_arr = np.asarray(eye, dtype='f8')
                         ordered_blends = sorted(
                             prepared_blends,
                             key=lambda entry: -float(np.sum((entry[1] - eye_arr) ** 2)),
                         )
-                        ctx.enable(gl.BLEND)
                         ctx.blend_func = (gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA, gl.ONE, gl.ONE_MINUS_SRC_ALPHA)
-                        ctx.depth_mask = False
                         try:
                             for vertices, _, state in ordered_blends:
+                                call_mode_id = state[8]
+                                if call_mode_id == 2:
+                                    ctx.enable(gl.BLEND)
+                                    ctx.depth_mask = False
+                                else:
+                                    ctx.disable(gl.BLEND)
+                                    ctx.depth_mask = True
                                 n_tris = len(vertices) // 3
                                 if 1 < n_tris <= _MAX_SORTED_BLEND_TRIS:
                                     tris = vertices.reshape(n_tris, 3, -1)
@@ -606,6 +684,8 @@ class Renderer:
                         finally:
                             ctx.depth_mask = True
                             ctx.disable(gl.BLEND)
+                            if "has_scene_grab" in program:
+                                program["has_scene_grab"].value = 0
 
             self.fallback_texture.use(1)
             if reflection:
