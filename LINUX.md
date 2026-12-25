@@ -72,7 +72,7 @@ with Renderer(1920, 1080) as r:
     print("Rendering on:", r.device["GL_RENDERER"], "via", r.backend)
     render_sequence(r, meridian, "./frames", count=120, fps=24)
 
-encode_mp4("./frames", "./promo.mp4\", fps=24, crf=17)
+encode_mp4("./frames", "./promo.mp4", fps=24, crf=17)
 ```
 
 ## Streaming true 8K UHD (`7680×4320`) directly to `hevc_nvenc`
