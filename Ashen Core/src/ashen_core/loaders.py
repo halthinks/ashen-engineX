@@ -1,4 +1,4 @@
-# Added in 2026 by halthinks (ashen-engineX 0.2.3): hardened OBJ, STL, binary glTF 2.0 (GLB + TEXCOORD_1 + KHR_texture_transform + KHR_materials_clearcoat + KHR_materials_emissive_strength + KHR_lights_punctual), and HDR (.hdr / .exr) loaders.
+# Added in 2026 by halthinks (ashen-engineX 0.2.4): hardened OBJ, STL, binary glTF 2.0 (GLB + TANGENT VEC4 + TEXCOORD_1 + KHR_texture_transform + KHR_materials_clearcoat + KHR_materials_emissive_strength + KHR_materials_ior + KHR_materials_transmission + KHR_lights_punctual), and HDR (.hdr / .exr) loaders.
 """Native 3D mesh and HDR environment map loaders for Ashen Core (OBJ, STL, GLB, HDR, EXR)."""
 from __future__ import annotations
 
@@ -42,6 +42,8 @@ SUPPORTED_GLTF_EXTENSIONS = frozenset({
     "KHR_texture_transform",
     "KHR_materials_clearcoat",
     "KHR_materials_emissive_strength",
+    "KHR_materials_ior",
+    "KHR_materials_transmission",
     "KHR_lights_punctual",
 })
 
@@ -436,6 +438,7 @@ def _mesh_from_indexed(
     *,
     uvs: np.ndarray | None = None,
     uvs1: np.ndarray | None = None,
+    tangents: np.ndarray | None = None,
     scale: float = 1.0,
     center: bool = False,
 ) -> Mesh:
@@ -471,6 +474,14 @@ def _mesh_from_indexed(
         if not np.all(np.isfinite(uv1_src)):
             raise ValueError("uvs1 contain non-finite (NaN/Inf) values")
 
+    tan_src = None
+    if tangents is not None:
+        tan_src = np.asarray(tangents, dtype=np.float32)
+        if tan_src.ndim != 2 or tan_src.shape != (len(pos), 4):
+            raise ValueError(f"tangents shape {tan_src.shape} must be ({len(pos)}, 4)")
+        if not np.all(np.isfinite(tan_src)):
+            raise ValueError("tangents contain non-finite (NaN/Inf) values")
+
     if center:
         lo, hi = pos.min(axis=0), pos.max(axis=0)
         pos = pos - 0.5 * (lo + hi)
@@ -494,6 +505,7 @@ def _mesh_from_indexed(
         nrm = nrm_src[idx] if nrm_src is not None else None
         tri_uv = uv_src[idx] if uv_src is not None else None
         tri_uv1 = uv1_src[idx] if uv1_src is not None else None
+        tri_tan = tan_src[idx] if tan_src is not None else None
     else:
         if len(pos) % 3 != 0:
             raise ValueError("unindexed triangle positions must be divisible by 3")
@@ -503,6 +515,7 @@ def _mesh_from_indexed(
         nrm = nrm_src
         tri_uv = uv_src
         tri_uv1 = uv1_src
+        tri_tan = tan_src
 
     if nrm is None:
         tris = tri_pos.reshape(-1, 3, 3).astype(np.float64)
@@ -520,6 +533,8 @@ def _mesh_from_indexed(
                 tri_uv = tri_uv.reshape(-1, 3, 2)[valid].reshape(-1, 2)
             if tri_uv1 is not None:
                 tri_uv1 = tri_uv1.reshape(-1, 3, 2)[valid].reshape(-1, 2)
+            if tri_tan is not None:
+                tri_tan = tri_tan.reshape(-1, 3, 4)[valid].reshape(-1, 4)
         face_n = (face_n / lengths).astype(np.float32)
         nrm = np.repeat(face_n, 3, axis=0)
     else:
@@ -536,6 +551,7 @@ def _mesh_from_indexed(
         nrm.astype(np.float32),
         tri_uv.astype(np.float32) if tri_uv is not None else None,
         tri_uv1.astype(np.float32) if tri_uv1 is not None else None,
+        tri_tan.astype(np.float32) if tri_tan is not None else None,
     )
 
 
@@ -1165,11 +1181,37 @@ def load_glb(
         cc_tc = cc_rough_tc = cc_norm_tc = 0
         cc_norm_scale = 1.0
         em_strength_mult = 1.0
+        ior_val = 1.5
+        trans_val = 0.0
+        trans_tex = None
+        trans_uv = None
+        trans_tc = 0
 
         if "extensions" in m:
             ext = m["extensions"]
             if not isinstance(ext, dict):
                 raise ValueError(f"GLB materials[{idx}].extensions must be an object")
+            if "KHR_materials_ior" in ext:
+                khr_ior = ext["KHR_materials_ior"]
+                if not isinstance(khr_ior, dict):
+                    raise ValueError("GLB KHR_materials_ior must be an object")
+                raw_ior = khr_ior.get("ior", 1.5)
+                if isinstance(raw_ior, bool) or not isinstance(raw_ior, (int, float)) or not math.isfinite(float(raw_ior)):
+                    raise ValueError("GLB KHR_materials_ior.ior must be a finite number")
+                ior_val = float(raw_ior)
+                if ior_val != 0.0 and ior_val < 1.0:
+                    raise ValueError(f"GLB KHR_materials_ior.ior must be >= 1.0 or 0.0, got {raw_ior!r}")
+
+            if "KHR_materials_transmission" in ext:
+                khr_tr = ext["KHR_materials_transmission"]
+                if not isinstance(khr_tr, dict):
+                    raise ValueError("GLB KHR_materials_transmission must be an object")
+                raw_tf = khr_tr.get("transmissionFactor", 0.0)
+                if isinstance(raw_tf, bool) or not isinstance(raw_tf, (int, float)) or not math.isfinite(float(raw_tf)) or not (0.0 <= float(raw_tf) <= 1.0):
+                    raise ValueError("GLB KHR_materials_transmission.transmissionFactor must be finite and lie in [0, 1]")
+                trans_val = float(raw_tf)
+                trans_tex, trans_uv, trans_tc = _texture_for(khr_tr.get("transmissionTexture"), "transmissionTexture")
+
             if "KHR_materials_emissive_strength" in ext:
                 es = ext["KHR_materials_emissive_strength"]
                 if not isinstance(es, dict):
@@ -1201,7 +1243,7 @@ def load_glb(
                         raise ValueError("clearcoatNormalTexture.scale must be finite and nonnegative")
                     cc_norm_scale = float(raw_cns)
 
-        explicit_uvs = [u for u in (base_uv, mr_uv, norm_uv, em_uv, occ_uv, cc_uv, cc_rough_uv, cc_norm_uv) if u is not None]
+        explicit_uvs = [u for u in (base_uv, mr_uv, norm_uv, em_uv, occ_uv, cc_uv, cc_rough_uv, cc_norm_uv, trans_uv) if u is not None]
         shared_uv = explicit_uvs[0] if explicit_uvs and all(u == explicit_uvs[0] for u in explicit_uvs) else UVTransform()
 
         built = Material(
@@ -1243,6 +1285,11 @@ def load_glb(
             clearcoat_uv_set=cc_tc if cc_tex is not None else 0,
             clearcoat_roughness_uv_set=cc_rough_tc if cc_rough_tex is not None else 0,
             clearcoat_normal_uv_set=cc_norm_tc if cc_norm_tex is not None else 0,
+            ior=ior_val,
+            transmission=trans_val,
+            transmission_texture=trans_tex,
+            transmission_uv_transform=trans_uv if trans_tex is not None else None,
+            transmission_uv_set=trans_tc if trans_tex is not None else 0,
         )
         decoded_materials[idx] = built
         return built
@@ -1258,7 +1305,7 @@ def load_glb(
     meshes = gltf.get("meshes", [])
     if not isinstance(nodes, list) or not isinstance(meshes, list):
         raise ValueError("GLB nodes and meshes must be lists")
-    collected: list[tuple[np.ndarray, np.ndarray | None, np.ndarray | None, np.ndarray | None, np.ndarray | None, Material]] = []
+    collected: list[tuple[np.ndarray, np.ndarray | None, np.ndarray | None, np.ndarray | None, np.ndarray | None, np.ndarray | None, Material]] = []
     collected_lights: list[tuple[dict, np.ndarray, np.ndarray]] = []
     total_vertices = 0
     visiting: set[int] = set()
@@ -1270,6 +1317,7 @@ def load_glb(
         if not isinstance(prims, list):
             raise ValueError("GLB mesh primitives must be a list")
         inv_t: np.ndarray | None = None
+        linear_det = 1.0
         checked_inv = False
         for prim in prims:
             if not isinstance(prim, dict):
@@ -1285,24 +1333,50 @@ def load_glb(
             pos = _gltf_accessor_array(gltf, bin_bytes, attrs["POSITION"]).astype(np.float64)
             pos_w = (pos @ linear.T + translation).astype(np.float32)
             nrm_w = None
+            if ("NORMAL" in attrs or "TANGENT" in attrs) and not checked_inv:
+                checked_inv = True
+                det = float(np.linalg.det(linear))
+                if math.isfinite(det) and abs(det) > 1e-12:
+                    linear_det = det
+                    try:
+                        cand = np.linalg.inv(linear).T
+                        if np.all(np.isfinite(cand)):
+                            inv_t = cand
+                    except np.linalg.LinAlgError:
+                        inv_t = None
             if "NORMAL" in attrs:
-                if not checked_inv:
-                    checked_inv = True
-                    det = float(np.linalg.det(linear))
-                    if math.isfinite(det) and abs(det) > 1e-12:
-                        try:
-                            cand = np.linalg.inv(linear).T
-                            if np.all(np.isfinite(cand)):
-                                inv_t = cand
-                        except np.linalg.LinAlgError:
-                            inv_t = None
                 if inv_t is None:
                     raise ValueError("GLB node has singular transform matrix for NORMAL transformation")
                 nrm_acc = _require_index(gltf.get("accessors", []), attrs["NORMAL"], "accessors")
                 if nrm_acc.get("type") != "VEC3":
                     raise ValueError("GLB NORMAL accessor must have type VEC3")
                 nrm = _gltf_accessor_array(gltf, bin_bytes, attrs["NORMAL"]).astype(np.float64)
+                if len(nrm) != len(pos_w):
+                    raise ValueError(f"GLB NORMAL count {len(nrm)} must match POSITION count {len(pos_w)}")
                 nrm_w = (nrm @ inv_t.T).astype(np.float32)
+            tan_w = None
+            if "TANGENT" in attrs:
+                if inv_t is None:
+                    raise ValueError("GLB node has singular transform matrix for TANGENT transformation")
+                tan_acc = _require_index(gltf.get("accessors", []), attrs["TANGENT"], "accessors")
+                if tan_acc.get("type") != "VEC4" or tan_acc.get("componentType") != 5126:
+                    raise ValueError("GLB TANGENT accessor must be VEC4 FLOAT (componentType=5126)")
+                tan_raw = _gltf_accessor_array(gltf, bin_bytes, attrs["TANGENT"]).astype(np.float64)
+                if len(tan_raw) != len(pos_w):
+                    raise ValueError(f"GLB TANGENT count {len(tan_raw)} must match POSITION count {len(pos_w)}")
+                if not np.all(np.isfinite(tan_raw)):
+                    raise ValueError("GLB TANGENT contains non-finite values")
+                raw_w = tan_raw[:, 3]
+                if not np.all(np.abs(np.abs(raw_w) - 1.0) <= 0.1):
+                    raise ValueError("GLB TANGENT handedness w must be +1.0 or -1.0")
+                txyz_w = tan_raw[:, :3] @ linear.T
+                tlens = np.linalg.norm(txyz_w, axis=1, keepdims=True)
+                if not np.all(np.isfinite(tlens)) or np.any(tlens[:, 0] < 1e-8):
+                    raise ValueError("GLB TANGENT xyz must have nonzero finite length")
+                txyz_unit = txyz_w / tlens
+                det_sign = -1.0 if linear_det < 0.0 else 1.0
+                tw_signed = np.where(raw_w < 0.0, -1.0, 1.0) * det_sign
+                tan_w = np.column_stack((txyz_unit, tw_signed)).astype(np.float32)
             uv_w = None
             if "TEXCOORD_0" in attrs:
                 uv_w = _load_gltf_uvs(gltf, bin_bytes, attrs["TEXCOORD_0"], "TEXCOORD_0")
@@ -1318,7 +1392,7 @@ def load_glb(
             total_vertices += added
             if total_vertices > MAX_MESH_VERTICES:
                 raise ValueError(f"GLB total expanded vertex count {total_vertices} exceeds limit {MAX_MESH_VERTICES}")
-            collected.append((pos_w, idx, nrm_w, uv_w, uv1_w, _mat_for(prim.get("material"))))
+            collected.append((pos_w, idx, nrm_w, uv_w, uv1_w, tan_w, _mat_for(prim.get("material"))))
 
     def _visit(node_idx: int, parent_mat: np.ndarray, depth: int = 0) -> None:
         nonlocal visits
@@ -1395,8 +1469,8 @@ def load_glb(
         shift = 0.5 * (all_p.min(axis=0) + all_p.max(axis=0))
 
     raw_parts: list[tuple[Mesh, Material]] = []
-    for pos_w, idx, nrm_w, uv_w, uv1_w, mat in collected:
-        mesh = _mesh_from_indexed(pos_w - shift, idx, nrm_w, uvs=uv_w, uvs1=uv1_w, scale=scale, center=False)
+    for pos_w, idx, nrm_w, uv_w, uv1_w, tan_w, mat in collected:
+        mesh = _mesh_from_indexed(pos_w - shift, idx, nrm_w, uvs=uv_w, uvs1=uv1_w, tangents=tan_w, scale=scale, center=False)
         raw_parts.append((mesh, mat))
 
     shift64 = shift.astype(np.float64)

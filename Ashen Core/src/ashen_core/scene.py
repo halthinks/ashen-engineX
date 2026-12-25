@@ -1,5 +1,5 @@
-# Modified in 2026 by halthinks (ashen-engineX 0.2.3) from Ashen Core 0.1.0rc6:
-# added TextureMap, EnvironmentMap, UVTransform, PunctualLight, Mesh.uvs/uvs1, PBR/clearcoat/alpha/UV Material fields, Camera roll, and Scene HDR IBL & KHR_lights_punctual controls.
+# Modified in 2026 by halthinks (ashen-engineX 0.2.4) from Ashen Core 0.1.0rc6:
+# added TextureMap, EnvironmentMap, UVTransform, PunctualLight, Mesh.uvs/uvs1/tangents + compute_tangents(), PBR/clearcoat/IOR/transmission/alpha/UV Material fields, Camera roll, and Scene HDR IBL & KHR_lights_punctual controls.
 """Scene data and coordinate conventions for Ashen Core."""
 from dataclasses import dataclass, field
 import math
@@ -207,11 +207,12 @@ def _validate_uv_set(value, label: str) -> int:
 
 @dataclass(eq=False)
 class Mesh:
-    """Local triangle vertices, normals, and optional TEXCOORD_0 / TEXCOORD_1 UV sets, expanded in draw order."""
+    """Local triangle vertices, normals, optional TEXCOORD_0 / TEXCOORD_1 UVs, and optional VEC4 tangents, expanded in draw order."""
     positions: np.ndarray
     normals: np.ndarray
     uvs: np.ndarray | None = None
     uvs1: np.ndarray | None = None
+    tangents: np.ndarray | None = None
 
     def __post_init__(self):
         p, n = (np.array(data, dtype='f4', copy=True) for data in (self.positions, self.normals))
@@ -232,7 +233,86 @@ class Mesh:
             if uv1.ndim != 2 or uv1.shape != (len(p), 2) or not np.isfinite(uv1).all():
                 raise ValueError("Mesh uvs1 must be finite N×2 coordinates matching positions")
             self.uvs1 = uv1
+        if self.tangents is not None:
+            raw_tan = np.asarray(self.tangents)
+            if raw_tan.dtype == np.bool_ or not np.issubdtype(raw_tan.dtype, np.number):
+                raise ValueError("Mesh tangents must be numeric N×4 vectors")
+            tan = np.array(raw_tan, dtype='f4', copy=True)
+            if tan.ndim != 2 or tan.shape != (len(p), 4) or not np.isfinite(tan).all():
+                raise ValueError("Mesh tangents must be finite N×4 (tx, ty, tz, w) vectors matching positions")
+            w = tan[:, 3].astype('f8')
+            zero_mask = np.abs(w) < 1e-6
+            valid_w = zero_mask | (np.abs(np.abs(w) - 1.0) <= 0.1)
+            if not np.all(valid_w):
+                raise ValueError("Mesh tangent handedness w must be -1.0, +1.0 (or 0.0 sentinel)")
+            active = ~zero_mask
+            if np.any(active):
+                t_lens = np.linalg.norm(tan[active, :3].astype('f8'), axis=1)
+                if not np.isfinite(t_lens).all() or np.any(t_lens < 1e-8):
+                    raise ValueError("Mesh tangents with nonzero w must have nonzero xyz length")
+                tan[active, :3] = (tan[active, :3].astype('f8') / t_lens[:, None]).astype('f4')
+                tan[active, 3] = np.where(w[active] < 0.0, -1.0, 1.0).astype('f4')
+            if np.any(zero_mask):
+                tan[zero_mask] = 0.0
+            self.tangents = tan
         self.positions, self.normals = p, n
+
+    def compute_tangents(self) -> "Mesh":
+        """Compute per-vertex MikkTSpace-compatible VEC4 (tx, ty, tz, w) tangents from positions, normals, and TEXCOORD_0 uvs."""
+        if self.uvs is None:
+            raise ValueError("Mesh.compute_tangents() requires TEXCOORD_0 uvs")
+        pos = self.positions.astype(np.float64)
+        nrm = self.normals.astype(np.float64)
+        nrm = nrm / np.maximum(np.linalg.norm(nrm, axis=1, keepdims=True), 1e-12)
+        uv = self.uvs.astype(np.float64)
+
+        n_tris = len(pos) // 3
+        p_tri = pos.reshape(n_tris, 3, 3)
+        uv_tri = uv.reshape(n_tris, 3, 2)
+        dp1 = p_tri[:, 1] - p_tri[:, 0]
+        dp2 = p_tri[:, 2] - p_tri[:, 0]
+        du1 = uv_tri[:, 1, 0] - uv_tri[:, 0, 0]
+        du2 = uv_tri[:, 2, 0] - uv_tri[:, 0, 0]
+        # glTF V increases downward while normal-map +Y (green) points upward (-V)
+        dv1_up = -(uv_tri[:, 1, 1] - uv_tri[:, 0, 1])
+        dv2_up = -(uv_tri[:, 2, 1] - uv_tri[:, 0, 1])
+
+        det = du1 * dv2_up - du2 * dv1_up
+        valid = np.abs(det) > 1e-12
+        inv_det = np.where(valid, 1.0 / np.where(valid, det, 1.0), 0.0)
+        tri_t = (dp1 * dv2_up[:, None] - dp2 * dv1_up[:, None]) * inv_det[:, None]
+        tri_b = (dp2 * du1[:, None] - dp1 * du2[:, None]) * inv_det[:, None]
+
+        # Weld identical (position, normal, uv) corners so smooth-shaded triangles share averaged MikkTSpace tangents
+        quant = np.hstack((
+            np.round(pos * 1e6).astype(np.int64),
+            np.round(nrm * 1e5).astype(np.int64),
+            np.round(uv * 1e6).astype(np.int64),
+        ))
+        _, inv_idx = np.unique(quant, axis=0, return_inverse=True)
+        n_unique = int(inv_idx.max()) + 1
+        acc_t = np.zeros((n_unique, 3), dtype=np.float64)
+        acc_b = np.zeros((n_unique, 3), dtype=np.float64)
+        rep_t = np.repeat(tri_t, 3, axis=0)
+        rep_b = np.repeat(tri_b, 3, axis=0)
+        np.add.at(acc_t, inv_idx, rep_t)
+        np.add.at(acc_b, inv_idx, rep_b)
+
+        vt = acc_t[inv_idx]
+        vb = acc_b[inv_idx]
+        ortho_t = vt - nrm * np.sum(nrm * vt, axis=1, keepdims=True)
+        t_len = np.linalg.norm(ortho_t, axis=1, keepdims=True)
+        degen = t_len[:, 0] < 1e-10
+        if np.any(degen):
+            up_ref = np.where(np.abs(nrm[:, 2:3]) > 0.92, np.array([[1.0, 0.0, 0.0]]), np.array([[0.0, 0.0, 1.0]]))
+            fallback_t = np.cross(up_ref, nrm)
+            fb_len = np.maximum(np.linalg.norm(fallback_t, axis=1, keepdims=True), 1e-12)
+            ortho_t[degen] = (fallback_t / fb_len)[degen]
+            t_len[degen] = 1.0
+        unit_t = ortho_t / t_len
+        handed = np.where(np.sum(np.cross(nrm, unit_t) * vb, axis=1) < 0.0, -1.0, 1.0)
+        tan_out = np.column_stack((unit_t, handed)).astype(np.float32)
+        return Mesh(self.positions, self.normals, self.uvs, self.uvs1, tan_out)
 
 
 @dataclass(frozen=True)
@@ -277,6 +357,11 @@ class Material:
     clearcoat_uv_set: int = 0
     clearcoat_roughness_uv_set: int = 0
     clearcoat_normal_uv_set: int = 0
+    ior: float = 1.5
+    transmission: float = 0.0
+    transmission_texture: TextureMap | None = None
+    transmission_uv_transform: UVTransform | None = None
+    transmission_uv_set: int = 0
 
     def __post_init__(self):
         _validate_hex_rgb(self.color, "color")
@@ -291,9 +376,16 @@ class Material:
             (self.occlusion_strength, "occlusion_strength"),
             (self.alpha, "alpha"),
             (self.alpha_cutoff, "alpha_cutoff"),
+            (self.transmission, "transmission"),
         ):
             if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val) or not (0.0 <= float(val) <= 1.0):
                 raise ValueError(f"{label} must lie between 0 and 1")
+        if isinstance(self.ior, bool) or not isinstance(self.ior, (int, float)) or not math.isfinite(float(self.ior)):
+            raise ValueError("ior must be a finite number (0.0 or >= 1.0)")
+        f_ior = float(self.ior)
+        if f_ior != 0.0 and f_ior < 1.0:
+            raise ValueError(f"ior must be >= 1.0 (or 0.0 for infinite-IOR compatibility mode), got {self.ior!r}")
+        object.__setattr__(self, "ior", f_ior)
         if isinstance(self.emissive_strength, bool) or not isinstance(self.emissive_strength, (int, float)) or not math.isfinite(self.emissive_strength) or self.emissive_strength < 0:
             raise ValueError("emissive_strength must be finite and nonnegative")
         for scale_val, scale_label in (
@@ -314,6 +406,7 @@ class Material:
             "clearcoat_texture",
             "clearcoat_roughness_texture",
             "clearcoat_normal_texture",
+            "transmission_texture",
         ):
             object.__setattr__(self, attr, _coerce_texture(getattr(self, attr), attr))
         if not isinstance(self.uv_transform, UVTransform):
@@ -327,6 +420,7 @@ class Material:
             "clearcoat_uv_transform",
             "clearcoat_roughness_uv_transform",
             "clearcoat_normal_uv_transform",
+            "transmission_uv_transform",
         ):
             uv_val = getattr(self, uv_attr)
             if uv_val is not None and not isinstance(uv_val, UVTransform):
@@ -340,10 +434,18 @@ class Material:
             "clearcoat_uv_set",
             "clearcoat_roughness_uv_set",
             "clearcoat_normal_uv_set",
+            "transmission_uv_set",
         ):
             object.__setattr__(self, set_attr, _validate_uv_set(getattr(self, set_attr), set_attr))
 
-    def effective_uv_transforms(self) -> tuple[UVTransform, UVTransform, UVTransform, UVTransform, UVTransform, UVTransform, UVTransform, UVTransform]:
+    def dielectric_f0(self) -> float:
+        """Return Khronos KHR_materials_ior dielectric normal-incidence Fresnel reflectance F0 (1.0 when ior == 0.0)."""
+        if self.ior == 0.0:
+            return 1.0
+        r = (self.ior - 1.0) / (self.ior + 1.0)
+        return float(r * r)
+
+    def effective_uv_transforms(self) -> tuple[UVTransform, UVTransform, UVTransform, UVTransform, UVTransform, UVTransform, UVTransform, UVTransform, UVTransform]:
         default_uv = self.uv_transform
         return (
             self.base_uv_transform if self.base_uv_transform is not None else default_uv,
@@ -354,9 +456,10 @@ class Material:
             self.clearcoat_uv_transform if self.clearcoat_uv_transform is not None else default_uv,
             self.clearcoat_roughness_uv_transform if self.clearcoat_roughness_uv_transform is not None else default_uv,
             self.clearcoat_normal_uv_transform if self.clearcoat_normal_uv_transform is not None else default_uv,
+            self.transmission_uv_transform if self.transmission_uv_transform is not None else default_uv,
         )
 
-    def effective_uv_sets(self) -> tuple[int, int, int, int, int, int, int, int]:
+    def effective_uv_sets(self) -> tuple[int, int, int, int, int, int, int, int, int]:
         return (
             self.base_uv_set,
             self.metallic_roughness_uv_set,
@@ -366,6 +469,7 @@ class Material:
             self.clearcoat_uv_set,
             self.clearcoat_roughness_uv_set,
             self.clearcoat_normal_uv_set,
+            self.transmission_uv_set,
         )
 
     def linear_rgb(self):
