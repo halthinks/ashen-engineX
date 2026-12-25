@@ -160,7 +160,7 @@ class PbrAndLoaderTests(unittest.TestCase):
     def test_version_and_pbr_sequence(self):
         import ashen_core
         from ashen_core import render_sequence
-        self.assertEqual(ashen_core.__version__, "0.2.1")
+        self.assertEqual(ashen_core.__version__, "0.2.2")
         scene = Scene(pbr=True, exposure=1.1)
         scene.add(box(1.0, 1.0, 1.0), Material("#d6a856", roughness=0.25, metallic=0.9, clearcoat=0.5))
         with tempfile.TemporaryDirectory() as tmp, Renderer(96, 64, shadow_size=128, samples=1) as renderer:
@@ -782,6 +782,337 @@ class PbrAndLoaderTests(unittest.TestCase):
                 # Floor right of x=0 (under shifted alpha=0 hole) is lit; floor left of x=0 (under shifted opaque gold) is shadowed!
                 self.assertGreater(int(img_sh[70, 86].mean()), int(img_sh[70, 42].mean()) + 40)
 
+
+    def test_khr_materials_clearcoat_textures_roughness_and_dual_normals(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            # Clearcoat factor map: left half r=0 (no coat), right half r=255 (full coat)
+            cc_arr = np.zeros((16, 16, 3), dtype=np.uint8)
+            cc_arr[:, 8:, 0] = 255
+            # Clearcoat roughness map: top half g=10 (glossy ~0.04), bottom half g=245 (rough ~0.96)
+            ccr_arr = np.zeros((16, 16, 3), dtype=np.uint8)
+            ccr_arr[:8, :, 1] = 10
+            ccr_arr[8:, :, 1] = 245
+            # Clearcoat normal map tilted strongly along +X in tangent space so reflection aims toward +X HDR lobe
+            ccn_arr = np.empty((16, 16, 3), dtype=np.uint8)
+            ccn_arr[:, :] = [169, 128, 248]
+
+            pngs = []
+            for arr in (cc_arr, ccr_arr, ccn_arr):
+                buf = io.BytesIO()
+                Image.fromarray(arr, "RGB").save(buf, format="PNG")
+                pngs.append(buf.getvalue())
+
+            positions = np.array([[-1.0, -1.0, 0.0], [1.0, -1.0, 0.0], [1.0, 1.0, 0.0], [-1.0, 1.0, 0.0]], dtype=np.float32)
+            normals = np.array([[0.0, 0.0, 1.0]] * 4, dtype=np.float32)
+            uvs = np.array([[0.0, 1.0], [1.0, 1.0], [1.0, 0.0], [0.0, 0.0]], dtype=np.float32)
+            indices = np.array([0, 1, 2, 0, 2, 3], dtype=np.uint16)
+
+            chunks = [positions.tobytes(), normals.tobytes(), uvs.tobytes(), indices.tobytes(), *pngs]
+            bvs, padded, cur = [], [], 0
+            for piece in chunks:
+                bvs.append({"buffer": 0, "byteOffset": cur, "byteLength": len(piece)})
+                pad = (4 - len(piece) % 4) % 4
+                padded.append(piece + (b"\x00" * pad))
+                cur += len(piece) + pad
+            bin_blob = b"".join(padded)
+
+            gltf = {
+                "asset": {"version": "2.0"},
+                "extensionsUsed": ["KHR_materials_clearcoat"],
+                "extensionsRequired": ["KHR_materials_clearcoat"],
+                "scene": 0,
+                "scenes": [{"nodes": [0]}],
+                "nodes": [{"mesh": 0}],
+                "meshes": [{"primitives": [{"attributes": {"POSITION": 0, "NORMAL": 1, "TEXCOORD_0": 2}, "indices": 3, "material": 0}]}],
+                "images": [{"bufferView": 4, "mimeType": "image/png"}, {"bufferView": 5, "mimeType": "image/png"}, {"bufferView": 6, "mimeType": "image/png"}],
+                "textures": [{"source": 0}, {"source": 1}, {"source": 2}],
+                "materials": [{
+                    "pbrMetallicRoughness": {
+                        "baseColorFactor": [0.02, 0.02, 0.03, 1.0],
+                        "metallicFactor": 0.0,
+                        "roughnessFactor": 0.95,
+                    },
+                    "extensions": {
+                        "KHR_materials_clearcoat": {
+                            "clearcoatFactor": 1.0,
+                            "clearcoatRoughnessFactor": 1.0,
+                            "clearcoatTexture": {"index": 0},
+                            "clearcoatRoughnessTexture": {"index": 1},
+                            "clearcoatNormalTexture": {"index": 2, "scale": 1.0},
+                        }
+                    },
+                }],
+                "bufferViews": bvs,
+                "accessors": [
+                    {"bufferView": 0, "componentType": 5126, "count": 4, "type": "VEC3"},
+                    {"bufferView": 1, "componentType": 5126, "count": 4, "type": "VEC3"},
+                    {"bufferView": 2, "componentType": 5126, "count": 4, "type": "VEC2"},
+                    {"bufferView": 3, "componentType": 5123, "count": 6, "type": "SCALAR"},
+                ],
+                "buffers": [{"byteLength": len(bin_blob)}],
+            }
+            jb = json.dumps(gltf).encode("utf-8")
+            jb += b" " * ((4 - len(jb) % 4) % 4)
+            glb_path = Path(tmp) / "clearcoat_full.glb"
+            glb_path.write_bytes(
+                struct.pack("<4sII", b"glTF", 2, 12 + 8 + len(jb) + 8 + len(bin_blob))
+                + struct.pack("<II", len(jb), 0x4E4F534A) + jb
+                + struct.pack("<II", len(bin_blob), 0x004E4942) + bin_blob
+            )
+
+            parts = load_glb(glb_path, y_up_to_z_up=False)
+            self.assertEqual(len(parts), 1)
+            mesh, mat = parts[0]
+            self.assertAlmostEqual(mat.clearcoat, 1.0)
+            self.assertAlmostEqual(mat.clearcoat_roughness, 1.0)
+            self.assertAlmostEqual(mat.clearcoat_normal_scale, 1.0)
+            self.assertIsNotNone(mat.clearcoat_texture)
+            self.assertIsNotNone(mat.clearcoat_roughness_texture)
+            self.assertIsNotNone(mat.clearcoat_normal_texture)
+
+            # Build an HDR environment map with a concentrated crimson studio emitter toward +X,+Z
+            h_env, w_env = 64, 128
+            v = (np.arange(h_env, dtype=np.float32) + 0.5) / h_env
+            u = (np.arange(w_env, dtype=np.float32) + 0.5) / w_env
+            theta = v[:, None] * math.pi
+            phi = (u[None, :] - 0.5) * (2.0 * math.pi)
+            dx = np.sin(theta) * np.cos(phi)
+            dz = np.broadcast_to(np.cos(theta), (h_env, w_env))
+            lobe = np.maximum(0.77 * dx + 0.64 * dz, 0.0) ** 36.0
+            env_arr = np.zeros((h_env, w_env, 3), dtype=np.float32)
+            env_arr[:, :, 0] = 0.005 + 85.0 * lobe
+            env_arr[:, :, 1] = 0.02 + 2.0 * lobe
+            env_arr[:, :, 2] = 0.04 + 2.0 * lobe
+            emap = EnvironmentMap.from_array(env_arr)
+
+            with Renderer(128, 128, shadow_size=256, samples=1) as renderer:
+                cam = Camera.look_at((0.0, -0.01, 2.5), (0.0, 0.0, 0.0), fov=45.0)
+                sc = Scene(
+                    sun=Sun(direction=(0.0, 0.0, 1.0), power=0.0),
+                    ambient=0.0, fog=0.0, pbr=True, fill_power=0.0,
+                    env_map=emap, env_intensity=1.5, env_background=False,
+                )
+                sc.add(mesh, mat)
+                img = renderer.render(sc, cam)
+                uncoated_left = int(img[40, 38, 0])
+                glossy_coat_top_right = int(img[38, 90, 0])
+                rough_coat_bottom_right = int(img[90, 90, 0])
+                self.assertGreater(glossy_coat_top_right, uncoated_left + 70)
+                self.assertGreater(glossy_coat_top_right, rough_coat_bottom_right + 35)
+
+    def test_khr_materials_emissive_strength_hdr_scaling(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            positions = np.array([[-0.9, -0.9, 0.0], [0.9, -0.9, 0.0], [0.9, 0.9, 0.0], [-0.9, 0.9, 0.0]], dtype=np.float32)
+            normals = np.array([[0.0, 0.0, 1.0]] * 4, dtype=np.float32)
+            indices = np.array([0, 1, 2, 0, 2, 3], dtype=np.uint16)
+            pos_b, nrm_b, idx_b = positions.tobytes(), normals.tobytes(), indices.tobytes()
+            pad = b"\x00" * ((4 - len(idx_b) % 4) % 4)
+            bin_blob = pos_b + nrm_b + idx_b + pad
+
+            gltf = {
+                "asset": {"version": "2.0"},
+                "extensionsUsed": ["KHR_materials_emissive_strength"],
+                "extensionsRequired": ["KHR_materials_emissive_strength"],
+                "scene": 0,
+                "scenes": [{"nodes": [0, 1, 2]}],
+                "nodes": [
+                    {"mesh": 0, "translation": [-1.2, 0.0, 0.0]},
+                    {"mesh": 1, "translation": [1.2, 0.0, 0.0]},
+                    {"mesh": 2, "translation": [0.0, 2.5, 0.0]},
+                ],
+                "meshes": [
+                    {"primitives": [{"attributes": {"POSITION": 0, "NORMAL": 1}, "indices": 2, "material": 0}]},
+                    {"primitives": [{"attributes": {"POSITION": 0, "NORMAL": 1}, "indices": 2, "material": 1}]},
+                    {"primitives": [{"attributes": {"POSITION": 0, "NORMAL": 1}, "indices": 2, "material": 2}]},
+                ],
+                "materials": [
+                    {
+                        "pbrMetallicRoughness": {"baseColorFactor": [0.02, 0.02, 0.02, 1.0]},
+                        "emissiveFactor": [0.12, 0.04, 0.02],
+                        "extensions": {"KHR_materials_emissive_strength": {"emissiveStrength": 0.5}},
+                    },
+                    {
+                        "pbrMetallicRoughness": {"baseColorFactor": [0.02, 0.02, 0.02, 1.0]},
+                        "emissiveFactor": [0.12, 0.04, 0.02],
+                        "extensions": {"KHR_materials_emissive_strength": {"emissiveStrength": 25.0}},
+                    },
+                    {
+                        "pbrMetallicRoughness": {"baseColorFactor": [0.02, 0.02, 0.02, 1.0]},
+                        "emissiveFactor": [0.8, 0.8, 0.8],
+                        "extensions": {"KHR_materials_emissive_strength": {"emissiveStrength": 0.0}},
+                    },
+                ],
+                "bufferViews": [
+                    {"buffer": 0, "byteOffset": 0, "byteLength": len(pos_b)},
+                    {"buffer": 0, "byteOffset": len(pos_b), "byteLength": len(nrm_b)},
+                    {"buffer": 0, "byteOffset": len(pos_b) + len(nrm_b), "byteLength": len(idx_b)},
+                ],
+                "accessors": [
+                    {"bufferView": 0, "componentType": 5126, "count": 4, "type": "VEC3"},
+                    {"bufferView": 1, "componentType": 5126, "count": 4, "type": "VEC3"},
+                    {"bufferView": 2, "componentType": 5123, "count": 6, "type": "SCALAR"},
+                ],
+                "buffers": [{"byteLength": len(bin_blob)}],
+            }
+            jb = json.dumps(gltf).encode("utf-8")
+            jb += b" " * ((4 - len(jb) % 4) % 4)
+            glb_path = Path(tmp) / "emissive_strength.glb"
+            glb_path.write_bytes(
+                struct.pack("<4sII", b"glTF", 2, 12 + 8 + len(jb) + 8 + len(bin_blob))
+                + struct.pack("<II", len(jb), 0x4E4F534A) + jb
+                + struct.pack("<II", len(bin_blob), 0x004E4942) + bin_blob
+            )
+
+            parts = load_glb(glb_path, y_up_to_z_up=False)
+            (_, mat_dim), (_, mat_hdr), (_, mat_off) = parts
+            self.assertAlmostEqual(mat_dim.emissive_strength, 0.06, places=5)
+            self.assertAlmostEqual(mat_hdr.emissive_strength, 3.0, places=5)
+            self.assertAlmostEqual(mat_off.emissive_strength, 0.0, places=6)
+
+            with Renderer(160, 96, shadow_size=256, samples=1) as renderer:
+                cam = Camera.look_at((0.0, -0.01, 4.2), (0.0, 0.0, 0.0), fov=45.0)
+                sc = Scene(
+                    sun=Sun(direction=(0.0, 0.0, 1.0), power=0.0),
+                    ambient=0.0, fog=0.0, horizon=(0.0, 0.0, 0.0), zenith=(0.0, 0.0, 0.0),
+                    pbr=True, fill_power=0.0, exposure=1.0,
+                )
+                sc.add(parts[0][0], mat_dim)
+                sc.add(parts[1][0], mat_hdr)
+                img = renderer.render(sc, cam)
+                left_dim = int(img[48, 44, 0])
+                right_hdr = int(img[48, 116, 0])
+                self.assertGreater(right_hdr, left_dim + 120)
+
+    def test_multi_texcoord_1_ao_lightmap_and_mask_shadow(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            # Tiled baseColorTexture on TEXCOORD_0: warm ivory tile
+            base_arr = np.full((16, 16, 3), [235, 225, 210], dtype=np.uint8)
+            base_arr[:2, :] = [180, 170, 155]
+            bbuf = io.BytesIO()
+            Image.fromarray(base_arr, "RGB").save(bbuf, format="PNG")
+            base_png = bbuf.getvalue()
+
+            # Non-overlapping baked AO lightmap on TEXCOORD_1: left half dark (r=8), right half bright (r=255)
+            ao_arr = np.zeros((16, 16, 3), dtype=np.uint8)
+            ao_arr[:, :8, 0] = 8
+            ao_arr[:, 8:, 0] = 255
+            abuf = io.BytesIO()
+            Image.fromarray(ao_arr, "RGB").save(abuf, format="PNG")
+            ao_png = abuf.getvalue()
+
+            # Cutout MASK texture sampled via TEXCOORD_1: left half opaque, right half alpha=0 hole
+            mask_arr = np.zeros((16, 16, 4), dtype=np.uint8)
+            mask_arr[:, :8] = [220, 180, 60, 255]
+            mask_arr[:, 8:] = [220, 180, 60, 0]
+            mbuf = io.BytesIO()
+            Image.fromarray(mask_arr, "RGBA").save(mbuf, format="PNG")
+            mask_png = mbuf.getvalue()
+
+            positions = np.array([[-1.0, -1.0, 0.0], [1.0, -1.0, 0.0], [1.0, 1.0, 0.0], [-1.0, 1.0, 0.0]], dtype=np.float32)
+            normals = np.array([[0.0, 0.0, 1.0]] * 4, dtype=np.float32)
+            # TEXCOORD_0 tiles 4x4 across the quad (so a naive 0..1 AO read on TEXCOORD_0 would stripe 4 times!)
+            uv0 = np.array([[0.0, 4.0], [4.0, 4.0], [4.0, 0.0], [0.0, 0.0]], dtype=np.float32)
+            # TEXCOORD_1 uses normalized UNSIGNED_SHORT (5123) 0..65535 spanning the quad once (non-overlapping lightmap)
+            uv1_u16 = np.array([[0, 65535], [65535, 65535], [65535, 0], [0, 0]], dtype=np.uint16)
+            indices = np.array([0, 1, 2, 0, 2, 3], dtype=np.uint16)
+
+            chunks = [positions.tobytes(), normals.tobytes(), uv0.tobytes(), uv1_u16.tobytes(), indices.tobytes(), base_png, ao_png, mask_png]
+            bvs, padded, cur = [], [], 0
+            for piece in chunks:
+                bvs.append({"buffer": 0, "byteOffset": cur, "byteLength": len(piece)})
+                pad = (4 - len(piece) % 4) % 4
+                padded.append(piece + (b"\x00" * pad))
+                cur += len(piece) + pad
+            bin_blob = b"".join(padded)
+
+            gltf = {
+                "asset": {"version": "2.0"},
+                "scene": 0,
+                "scenes": [{"nodes": [0, 1]}],
+                "nodes": [{"mesh": 0}, {"mesh": 1}],
+                "meshes": [
+                    {"primitives": [{"attributes": {"POSITION": 0, "NORMAL": 1, "TEXCOORD_0": 2, "TEXCOORD_1": 3}, "indices": 4, "material": 0}]},
+                    {"primitives": [{"attributes": {"POSITION": 0, "NORMAL": 1, "TEXCOORD_0": 2, "TEXCOORD_1": 3}, "indices": 4, "material": 1}]},
+                ],
+                "images": [
+                    {"bufferView": 5, "mimeType": "image/png"},
+                    {"bufferView": 6, "mimeType": "image/png"},
+                    {"bufferView": 7, "mimeType": "image/png"},
+                ],
+                "textures": [{"source": 0}, {"source": 1}, {"source": 2}],
+                "materials": [
+                    {
+                        "pbrMetallicRoughness": {
+                            "baseColorTexture": {"index": 0, "texCoord": 0},
+                            "metallicFactor": 0.0,
+                            "roughnessFactor": 0.85,
+                        },
+                        "occlusionTexture": {"index": 1, "texCoord": 1, "strength": 1.0},
+                    },
+                    {
+                        "pbrMetallicRoughness": {
+                            "baseColorTexture": {"index": 2, "texCoord": 1},
+                            "metallicFactor": 0.1,
+                            "roughnessFactor": 0.5,
+                        },
+                        "alphaMode": "MASK",
+                        "alphaCutoff": 0.5,
+                    },
+                ],
+                "bufferViews": bvs,
+                "accessors": [
+                    {"bufferView": 0, "componentType": 5126, "count": 4, "type": "VEC3"},
+                    {"bufferView": 1, "componentType": 5126, "count": 4, "type": "VEC3"},
+                    {"bufferView": 2, "componentType": 5126, "count": 4, "type": "VEC2"},
+                    {"bufferView": 3, "componentType": 5123, "count": 4, "type": "VEC2", "normalized": True},
+                    {"bufferView": 4, "componentType": 5123, "count": 6, "type": "SCALAR"},
+                ],
+                "buffers": [{"byteLength": len(bin_blob)}],
+            }
+            jb = json.dumps(gltf).encode("utf-8")
+            jb += b" " * ((4 - len(jb) % 4) % 4)
+            glb_path = Path(tmp) / "texcoord1_ao_lightmap.glb"
+            glb_path.write_bytes(
+                struct.pack("<4sII", b"glTF", 2, 12 + 8 + len(jb) + 8 + len(bin_blob))
+                + struct.pack("<II", len(jb), 0x4E4F534A) + jb
+                + struct.pack("<II", len(bin_blob), 0x004E4942) + bin_blob
+            )
+
+            (ao_mesh, ao_mat), (mask_mesh, mask_mat) = load_glb(glb_path, y_up_to_z_up=False)
+            self.assertIsNotNone(ao_mesh.uvs)
+            self.assertIsNotNone(ao_mesh.uvs1)
+            self.assertEqual(ao_mesh.uvs1.shape, (6, 2))
+            self.assertEqual(ao_mat.base_uv_set, 0)
+            self.assertEqual(ao_mat.occlusion_uv_set, 1)
+            self.assertEqual(mask_mat.base_uv_set, 1)
+
+            with Renderer(128, 128, shadow_size=512, samples=1) as renderer:
+                # 1) Pure IBL lighting: left half (u1 < 0.5, including u1=0.35 where tiled u0 wraps to >0.5!) must stay dark from TEXCOORD_1 AO!
+                cam = Camera.look_at((0.0, -0.01, 2.6), (0.0, 0.0, 0.0), fov=45.0)
+                sc_ao = Scene(
+                    sun=Sun(direction=(0.0, 0.0, 1.0), power=0.0),
+                    ambient=0.85, fog=0.0, horizon=(0.8, 0.85, 0.9), zenith=(0.9, 0.95, 1.0),
+                    pbr=True, fill_power=0.0, exposure=1.2,
+                )
+                sc_ao.add(ao_mesh, ao_mat)
+                img_ao = renderer.render(sc_ao, cam)
+                # Column 50 corresponds to u1 ~= 0.35 (where 4x tiled u0 = 1.4 -> frac 0.4, and col 46 is u1 ~= 0.30 -> 4x u0 = 1.2; col 54 is u1 ~= 0.40 -> 4x u0 = 1.6 > 0.5!)
+                occluded_left_at_u0_gt_half = int(img_ao[64, 54].mean())
+                unoccluded_right = int(img_ao[64, 88].mean())
+                self.assertGreater(unoccluded_right, occluded_left_at_u0_gt_half + 70)
+
+                # 2) TEXCOORD_1 MASK cutout shadow casting onto receiver floor
+                cam_sh = Camera.look_at((0.0, -2.6, 1.2), (0.0, 0.0, -0.5), fov=45.0)
+                sc_sh = Scene(
+                    sun=Sun(direction=(0.0, 0.0, 1.0), power=3.5, color=(1.0, 1.0, 1.0)),
+                    ambient=0.18, fog=0.0, horizon=(0.1, 0.1, 0.1), zenith=(0.1, 0.1, 0.1),
+                    pbr=True, fill_power=0.0,
+                )
+                sc_sh.add(box(4.0, 4.0, 0.1), Material("#ffffff", roughness=0.9), position=(0.0, 0.0, -0.6))
+                sc_sh.add(mask_mesh, mask_mat, position=(0.0, 0.0, 1.8))
+                img_sh = renderer.render(sc_sh, cam_sh)
+                # Floor right of x=0 (under TEXCOORD_1 alpha=0 hole) is lit; floor left of x=0 is shadowed
+                self.assertGreater(int(img_sh[70, 86].mean()), int(img_sh[70, 42].mean()) + 40)
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,3 +1,10 @@
+# Ashen Core 0.2.2 (ashen-engineX)
+
+glTF 2.0 dual-normal clearcoat, HDR emissive strength, and multi-UV (`TEXCOORD_1`) lightmap release built on Ashen Core 0.2.1:
+
+- **Full glTF 2.0 `KHR_materials_clearcoat` & `KHR_materials_emissive_strength`**: Dual-normal clearcoat shading (`clearcoatFactor`, `clearcoatRoughnessFactor`, `.r`-channel `clearcoatTexture`, `.g`-channel `clearcoatRoughnessTexture`, independent `clearcoatNormalTexture` + `scale`), unbounded HDR `emissiveStrength` scaling, and fail-closed `extensionsRequired` validation (`SUPPORTED_GLTF_EXTENSIONS`).
+- **Multi-UV `TEXCOORD_0` + `TEXCOORD_1` Lightmap & Cutout Support (`Mesh.uvs1`, `Material.*_uv_set`)**: Full `TEXCOORD_1` (`FLOAT`, normalized `UNSIGNED_BYTE`, and normalized `UNSIGNED_SHORT`) parsing in `load_glb()` and per-slot `0|1` UV set routing across all eight PBR/AO/clearcoat samplers in `surface.frag` plus `MASK`/`BLEND` cutout shadow maps in `depth.frag` (enabling baked non-overlapping `TEXCOORD_1` `occlusionTexture` AO lightmaps alongside tiled `TEXCOORD_0` base/normal maps).
+
 # Ashen Core 0.2.1 (ashen-engineX)
 
 HDR image-based lighting, glTF 2.0 texture transforms, alpha/AO, and GPU benchmark release built on Ashen Core 0.2.0:

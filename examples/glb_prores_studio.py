@@ -212,21 +212,24 @@ def write_demo_textured_glb(dest: Path) -> Path:
 
     meshes_json = []
     for mat_idx, (pos, nrm, uv, idx) in enumerate(geoms):
+        uv1 = np.clip(uv, 0.0, 1.0).astype(np.float32)
         bv_p = _push_bytes(pos.tobytes())
         bv_n = _push_bytes(nrm.tobytes())
         bv_u = _push_bytes(uv.tobytes())
+        bv_u1 = _push_bytes(uv1.tobytes())
         bv_i = _push_bytes(idx.tobytes())
         acc_base = len(accessors)
         accessors.extend([
             {"bufferView": bv_p, "componentType": 5126, "count": len(pos), "type": "VEC3"},
             {"bufferView": bv_n, "componentType": 5126, "count": len(nrm), "type": "VEC3"},
             {"bufferView": bv_u, "componentType": 5126, "count": len(uv), "type": "VEC2"},
+            {"bufferView": bv_u1, "componentType": 5126, "count": len(uv1), "type": "VEC2"},
             {"bufferView": bv_i, "componentType": 5123, "count": len(idx), "type": "SCALAR"},
         ])
         meshes_json.append({
             "primitives": [{
-                "attributes": {"POSITION": acc_base, "NORMAL": acc_base + 1, "TEXCOORD_0": acc_base + 2},
-                "indices": acc_base + 3,
+                "attributes": {"POSITION": acc_base, "NORMAL": acc_base + 1, "TEXCOORD_0": acc_base + 2, "TEXCOORD_1": acc_base + 3},
+                "indices": acc_base + 4,
                 "material": mat_idx,
             }]
         })
@@ -241,6 +244,7 @@ def write_demo_textured_glb(dest: Path) -> Path:
     bin_blob = b"".join(pieces)
     gltf = {
         "asset": {"version": "2.0", "generator": "ashen-engineX glb_prores_studio"},
+        "extensionsUsed": ["KHR_texture_transform", "KHR_materials_clearcoat", "KHR_materials_emissive_strength"],
         "scene": 0,
         "scenes": [{"nodes": [0, 1, 2, 3]}],
         "nodes": [{"mesh": 0}, {"mesh": 1}, {"mesh": 2}, {"mesh": 3}],
@@ -255,7 +259,7 @@ def write_demo_textured_glb(dest: Path) -> Path:
                     "metallicRoughnessTexture": {"index": 1},
                 },
                 "normalTexture": {"index": 2, "scale": 1.0, "extensions": {"KHR_texture_transform": {"scale": [2.0, 1.0], "offset": [0.125, 0.0]}}},
-                "occlusionTexture": {"index": 3, "strength": 0.95},
+                "occlusionTexture": {"index": 3, "texCoord": 1, "strength": 0.95},
                 "alphaMode": "OPAQUE",
             },
             {
@@ -276,7 +280,8 @@ def write_demo_textured_glb(dest: Path) -> Path:
                     "roughnessFactor": 0.3,
                 },
                 "emissiveTexture": {"index": 5},
-                "emissiveFactor": [1.0, 2.2, 2.8],
+                "emissiveFactor": [0.35, 0.78, 1.0],
+                "extensions": {"KHR_materials_emissive_strength": {"emissiveStrength": 2.8}},
                 "alphaMode": "OPAQUE",
             },
             {
@@ -286,7 +291,7 @@ def write_demo_textured_glb(dest: Path) -> Path:
                     "metallicFactor": 0.0,
                     "roughnessFactor": 0.08,
                 },
-                "extensions": {"KHR_materials_clearcoat": {"clearcoatFactor": 0.95}},
+                "extensions": {"KHR_materials_clearcoat": {"clearcoatFactor": 0.95, "clearcoatRoughnessFactor": 0.05}},
                 "alphaMode": "BLEND",
             },
         ],
