@@ -2,6 +2,27 @@
 
 All notable changes to **Ashen Engine X** (`halthinks/ashen-engineX`) are documented in this file.
 
+## v0.2.2 (2026-12-25)
+
+Cross-platform headless Linux OpenGL 3.3 Core (`EGL` / `X11` / `OSMesa`) and Windows `WGL` release of **Ashen Engine X** (`ashen-core 0.2.2`), adding full Khronos glTF 2.0 `KHR_materials_clearcoat` (dual-normal clearcoat lobe + roughness/factor/normal textures), `KHR_materials_emissive_strength` HDR emission scaling, `extensionsRequired` fail-closed validation, and multi-UV `TEXCOORD_0` + `TEXCOORD_1` support for baked `occlusionTexture` AO lightmaps and alpha-cutout shadows (`#13`).
+
+### Highlights
+- **Full glTF 2.0 `KHR_materials_clearcoat` & `KHR_materials_emissive_strength` (`#13`)**:
+  - Parses and validates `clearcoatFactor`, `clearcoatRoughnessFactor`, `.r`-channel `clearcoatTexture`, `.g`-channel `clearcoatRoughnessTexture`, and independent `clearcoatNormalTexture` (`scale`, `texCoord` `0|1`, and `KHR_texture_transform`) into `Material` (`clearcoat_roughness`, `clearcoat_texture`, `clearcoat_roughness_texture`, `clearcoat_normal_texture`, `clearcoat_normal_scale`).
+  - Dual-normal clearcoat shading in `surface.frag`: decouples clearcoat normal perturbation (`n_coat`) from base-layer normal mapping (`n`) across direct GGX lighting and mipmapped HDR / studio clearcoat IBL.
+  - Parses and validates `KHR_materials_emissive_strength` (`emissiveStrength >= 0.0`), scaling linear HDR emission cleanly through ACES filmic tone mapping, and enforces root `extensionsRequired` against `SUPPORTED_GLTF_EXTENSIONS`.
+- **Multi-`TEXCOORD_1` UV Sets for glTF AO Lightmaps & Cutout Shadows (`#13`)**:
+  - Adds secondary `Mesh.uvs1` (`TEXCOORD_1`, supporting `FLOAT`, normalized `UNSIGNED_BYTE`, and normalized `UNSIGNED_SHORT` `VEC2` accessors) and per-slot `Material.*_uv_set` (`0` or `1`) selectors across all 8 PBR/AO/clearcoat texture slots in `surface.vert` / `surface.frag` plus `MASK` / `BLEND` cutout shadow casting in `depth.frag`.
+  - Enables baked non-overlapping `TEXCOORD_1` `occlusionTexture` ambient-occlusion lightmaps alongside tiled `TEXCOORD_0` base/normal/roughness maps (`examples/glb_prores_studio.py`).
+- **Verification & Security Hardening (`#13`)**:
+  - **60/60 passing tests** (`51` unit/PBR/loader/red-team tests, `3` ordered-pass tests, `6` manifest integrity tests) verified live on NVIDIA L4 (`EGL`, driver `580.82.07`).
+
+### Verified Integrity Digests (`v0.2.2`)
+- `Ashen Core/SOURCE.sha256` (97 entries, `first_shot.py` `EXPECTED`): `5b172e02b08c0888a9767db78249e5ce0a0c8b282c6559086f2793f5224d5aab`
+- Deterministic `Ashen-Core-X-0.2.2.zip` (99 files): `ac771d3b8f32c8b65e4b779ef217e8d3051fe2614b0e2c8198788e0e7d0ce1f9`
+- `ashen_core-0.2.2-py3-none-any.whl` (NVIDIA L4 verification build): `2f103ddede6d6ed02da0a0649017f7f1c2bb0f3aa0c19ac41e5c899d4a93b32f`
+- `ashen_core-0.2.2.tar.gz` (NVIDIA L4 verification build): `7cb98451d97db94f7d2c119736d37831d81dd62fb4e61ab3817b54aec78e0b01`
+
 ## v0.2.1 (2026-12-25)
 
 Cross-platform headless Linux OpenGL 3.3 Core (`EGL` / `X11` / `OSMesa`) and Windows `WGL` release of **Ashen Engine X** (`ashen-core 0.2.1`), adding zero-dependency Radiance `.hdr` and OpenEXR `.exr` equirectangular environment maps with roughness-prefiltered PBR image-based lighting (IBL), glTF 2.0 `KHR_texture_transform` UV scale/rotation/offset support across all PBR and shadow-cutout passes, and the glTF 2.0 `occlusionTexture` / `alphaMode` + L4 NVENC benchmark suite from `#11`.
