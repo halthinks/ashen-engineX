@@ -1,4 +1,4 @@
-# Added in 2026 by halthinks (ashen-engineX 0.2.2): hardened OBJ, STL, binary glTF 2.0 (GLB + TEXCOORD_1 + KHR_texture_transform + KHR_materials_clearcoat + KHR_materials_emissive_strength), and HDR (.hdr / .exr) loaders.
+# Added in 2026 by halthinks (ashen-engineX 0.2.3): hardened OBJ, STL, binary glTF 2.0 (GLB + TEXCOORD_1 + KHR_texture_transform + KHR_materials_clearcoat + KHR_materials_emissive_strength + KHR_lights_punctual), and HDR (.hdr / .exr) loaders.
 """Native 3D mesh and HDR environment map loaders for Ashen Core (OBJ, STL, GLB, HDR, EXR)."""
 from __future__ import annotations
 
@@ -21,6 +21,7 @@ from .scene import (
     EnvironmentMap,
     Material,
     Mesh,
+    PunctualLight,
     TextureMap,
     UVTransform,
 )
@@ -35,12 +36,22 @@ MAX_MESH_VERTICES = 10_000_000
 MAX_GLTF_ACCESSOR_ELEMENTS = 10_000_000
 MAX_GLTF_DEPTH = 64
 MAX_GLTF_VISITS = 100_000
+MAX_GLTF_LIGHTS = 1024
 _ALLOWED_GLTF_IMAGE_FORMATS = frozenset({"PNG", "JPEG", "WEBP", "BMP", "TGA"})
 SUPPORTED_GLTF_EXTENSIONS = frozenset({
     "KHR_texture_transform",
     "KHR_materials_clearcoat",
     "KHR_materials_emissive_strength",
+    "KHR_lights_punctual",
 })
+
+
+class GlbAsset(list):
+    """List of (Mesh, Material) pairs returned by load_glb(), with parsed KHR_lights_punctual lights on .lights."""
+
+    def __init__(self, iterable=(), *, lights: tuple[PunctualLight, ...] = ()):
+        super().__init__(iterable)
+        self.lights: tuple[PunctualLight, ...] = tuple(lights)
 
 _EXR_MAGIC = 20000630
 _EXR_UNSUPPORTED_FLAGS = 0x200 | 0x800 | 0x1000  # tiled | deep | multipart
@@ -854,8 +865,107 @@ def _node_matrix(node: dict) -> np.ndarray:
     return mat
 
 
-def load_glb(path: str | Path, *, scale: float = 1.0, center: bool = False, y_up_to_z_up: bool = True) -> list[tuple[Mesh, Material]]:
-    """Load a binary glTF 2.0 (.glb) asset (including embedded PBR/normal/AO/emissive textures & KHR_texture_transform) into (Mesh, Material) pairs."""
+
+def _parse_khr_lights_punctual_defs(gltf: dict) -> list[dict]:
+    if "extensions" not in gltf:
+        return []
+    root_exts = gltf["extensions"]
+    if not isinstance(root_exts, dict):
+        raise ValueError("GLB root extensions must be an object")
+    if "KHR_lights_punctual" not in root_exts:
+        return []
+    khr = root_exts["KHR_lights_punctual"]
+    if not isinstance(khr, dict):
+        raise ValueError("GLB KHR_lights_punctual must be an object")
+    raw_lights = khr.get("lights", [])
+    if not isinstance(raw_lights, list):
+        raise ValueError("GLB KHR_lights_punctual.lights must be a list")
+    if len(raw_lights) > MAX_GLTF_LIGHTS:
+        raise ValueError(f"GLB KHR_lights_punctual.lights count {len(raw_lights)} exceeds limit {MAX_GLTF_LIGHTS}")
+
+    parsed: list[dict] = []
+    half_pi = math.pi / 2.0
+    for idx, ldef in enumerate(raw_lights):
+        if not isinstance(ldef, dict):
+            raise ValueError(f"GLB KHR_lights_punctual.lights[{idx}] must be an object")
+        ltype = ldef.get("type")
+        if not isinstance(ltype, str) or ltype not in ("directional", "point", "spot"):
+            raise ValueError(f"Unsupported GLB KHR_lights_punctual type at index {idx}: {ltype!r}")
+
+        raw_col = ldef.get("color", [1.0, 1.0, 1.0])
+        if not isinstance(raw_col, (list, tuple)) or len(raw_col) != 3:
+            raise ValueError(f"GLB KHR_lights_punctual.lights[{idx}].color must contain 3 numbers")
+        col_vals = []
+        for c in raw_col:
+            if isinstance(c, bool) or not isinstance(c, (int, float)) or not math.isfinite(float(c)) or float(c) < 0.0:
+                raise ValueError(f"GLB KHR_lights_punctual.lights[{idx}].color must be finite and nonnegative")
+            col_vals.append(float(c))
+
+        raw_int = ldef.get("intensity", 1.0)
+        if isinstance(raw_int, bool) or not isinstance(raw_int, (int, float)) or not math.isfinite(float(raw_int)) or float(raw_int) < 0.0:
+            raise ValueError(f"GLB KHR_lights_punctual.lights[{idx}].intensity must be finite and nonnegative")
+        intensity = float(raw_int)
+
+        lrange = None
+        if "range" in ldef:
+            raw_rng = ldef["range"]
+            if isinstance(raw_rng, bool) or not isinstance(raw_rng, (int, float)) or not math.isfinite(float(raw_rng)) or float(raw_rng) <= 0.0:
+                raise ValueError(f"GLB KHR_lights_punctual.lights[{idx}].range must be finite and strictly positive")
+            if ltype in ("point", "spot"):
+                lrange = float(raw_rng)
+
+        inner = 0.0
+        outer = math.pi / 4.0
+        if ltype == "spot":
+            if "spot" not in ldef or not isinstance(ldef["spot"], dict):
+                raise ValueError(f"GLB KHR_lights_punctual spot light[{idx}] requires a spot object")
+            spot_obj = ldef["spot"]
+            raw_in = spot_obj.get("innerConeAngle", 0.0)
+            raw_out = spot_obj.get("outerConeAngle", math.pi / 4.0)
+            if (
+                isinstance(raw_in, bool) or not isinstance(raw_in, (int, float)) or not math.isfinite(float(raw_in))
+                or isinstance(raw_out, bool) or not isinstance(raw_out, (int, float)) or not math.isfinite(float(raw_out))
+            ):
+                raise ValueError(f"GLB KHR_lights_punctual.lights[{idx}].spot cone angles must be finite numbers")
+            inner = float(raw_in)
+            outer = float(raw_out)
+            if inner < 0.0 or outer > half_pi + 1e-7 or inner >= outer:
+                raise ValueError(
+                    f"GLB KHR_lights_punctual.lights[{idx}].spot requires 0 <= innerConeAngle < outerConeAngle <= pi/2"
+                )
+            outer = min(outer, half_pi)
+        elif "spot" in ldef and not isinstance(ldef["spot"], dict):
+            raise ValueError(f"GLB KHR_lights_punctual.lights[{idx}].spot must be an object")
+
+        raw_name = ldef.get("name", "")
+        if not isinstance(raw_name, str):
+            raise ValueError(f"GLB KHR_lights_punctual.lights[{idx}].name must be a string")
+
+        parsed.append({
+            "type": ltype,
+            "color": (col_vals[0], col_vals[1], col_vals[2]),
+            "intensity": intensity,
+            "range": lrange,
+            "inner_cone_angle": inner,
+            "outer_cone_angle": outer,
+            "name": raw_name,
+        })
+    return parsed
+
+
+def load_glb(
+    path: str | Path,
+    *,
+    scale: float = 1.0,
+    center: bool = False,
+    y_up_to_z_up: bool = True,
+    return_lights: bool = False,
+) -> GlbAsset | tuple[GlbAsset, list[PunctualLight]]:
+    """Load a binary glTF 2.0 (.glb) asset (including embedded PBR/clearcoat/AO textures & KHR_lights_punctual) into a GlbAsset list of (Mesh, Material) pairs."""
+    if not isinstance(return_lights, bool):
+        raise ValueError("return_lights must be a bool")
+    if isinstance(scale, bool) or not isinstance(scale, (int, float)) or not math.isfinite(float(scale)) or float(scale) <= 0.0:
+        raise ValueError(f"scale must be finite and positive, got {scale!r}")
     raw = _read_bounded_bytes(path)
     if len(raw) < 20 or raw[:4] != b"glTF":
         raise ValueError(f"Not a valid binary glTF (.glb) file: {path}")
@@ -911,6 +1021,8 @@ def load_glb(path: str | Path, *, scale: float = 1.0, center: bool = False, y_up
         for req_name in ext_req:
             if req_name not in SUPPORTED_GLTF_EXTENSIONS:
                 raise ValueError(f"Unsupported required glTF extension: {req_name!r}")
+
+    light_defs = _parse_khr_lights_punctual_defs(gltf)
 
     materials_raw = gltf.get("materials", [])
     textures_raw = gltf.get("textures", [])
@@ -1147,6 +1259,7 @@ def load_glb(path: str | Path, *, scale: float = 1.0, center: bool = False, y_up
     if not isinstance(nodes, list) or not isinstance(meshes, list):
         raise ValueError("GLB nodes and meshes must be lists")
     collected: list[tuple[np.ndarray, np.ndarray | None, np.ndarray | None, np.ndarray | None, np.ndarray | None, Material]] = []
+    collected_lights: list[tuple[dict, np.ndarray, np.ndarray]] = []
     total_vertices = 0
     visiting: set[int] = set()
     visits = 0
@@ -1225,6 +1338,26 @@ def load_glb(path: str | Path, *, scale: float = 1.0, center: bool = False, y_up
             if "mesh" in node:
                 mesh_def = _require_index(meshes, node["mesh"], "meshes")
                 _collect_primitives(mesh_def, world[:3, :3], world[:3, 3])
+            if "extensions" in node:
+                node_exts = node["extensions"]
+                if not isinstance(node_exts, dict):
+                    raise ValueError(f"GLB nodes[{node_idx}].extensions must be an object")
+                if "KHR_lights_punctual" in node_exts:
+                    nl_ext = node_exts["KHR_lights_punctual"]
+                    if not isinstance(nl_ext, dict) or "light" not in nl_ext:
+                        raise ValueError(f"GLB nodes[{node_idx}] KHR_lights_punctual must be an object with a light index")
+                    l_idx = nl_ext["light"]
+                    if not _is_strict_nonneg_int(l_idx) or l_idx >= len(light_defs):
+                        raise ValueError(f"Invalid GLB KHR_lights_punctual light index: {l_idx!r}")
+                    if len(collected_lights) >= MAX_GLTF_LIGHTS:
+                        raise ValueError(f"GLB instantiated punctual light count exceeds limit {MAX_GLTF_LIGHTS}")
+                    raw_emit_dir = world[:3, :3] @ np.array([0.0, 0.0, -1.0], dtype=np.float64)
+                    emit_norm = float(np.linalg.norm(raw_emit_dir))
+                    if not math.isfinite(emit_norm) or emit_norm < 1e-12:
+                        raise ValueError(f"GLB punctual light node {node_idx} has singular transform for light direction")
+                    emit_dir = raw_emit_dir / emit_norm
+                    light_pos_w = world[:3, 3].astype(np.float64).copy()
+                    collected_lights.append((light_defs[l_idx], light_pos_w, emit_dir))
             children = node.get("children", [])
             if not isinstance(children, list):
                 raise ValueError(f"GLB node {node_idx} children must be a list")
@@ -1251,18 +1384,48 @@ def load_glb(path: str | Path, *, scale: float = 1.0, center: bool = False, y_up
             mesh_def = _require_index(meshes, mesh_idx, "meshes")
             _collect_primitives(mesh_def, axis_conv[:3, :3], np.zeros(3, dtype=float))
 
-    if not collected:
+    if not collected and not (return_lights and collected_lights):
         raise ValueError(f"GLB contains no triangle primitives: {path}")
 
     shift = np.zeros(3, dtype=np.float32)
-    if center:
+    if center and collected:
         all_p = np.concatenate([c[0] for c in collected], axis=0)
         if not np.all(np.isfinite(all_p)):
             raise ValueError("GLB positions contain non-finite values")
         shift = 0.5 * (all_p.min(axis=0) + all_p.max(axis=0))
 
-    parts: list[tuple[Mesh, Material]] = []
+    raw_parts: list[tuple[Mesh, Material]] = []
     for pos_w, idx, nrm_w, uv_w, uv1_w, mat in collected:
         mesh = _mesh_from_indexed(pos_w - shift, idx, nrm_w, uvs=uv_w, uvs1=uv1_w, scale=scale, center=False)
-        parts.append((mesh, mat))
-    return parts
+        raw_parts.append((mesh, mat))
+
+    shift64 = shift.astype(np.float64)
+    fscale = float(scale)
+    built_lights: list[PunctualLight] = []
+    for ldef, lpos_w, ldir_w in collected_lights:
+        scaled_pos = (lpos_w - shift64) * fscale
+        if not np.all(np.isfinite(scaled_pos)):
+            raise ValueError("scaled GLB punctual light position overflowed")
+        scaled_range = None
+        if ldef["range"] is not None:
+            scaled_range = float(ldef["range"]) * fscale
+            if not math.isfinite(scaled_range) or scaled_range <= 0.0:
+                raise ValueError("scaled GLB punctual light range overflowed")
+        built_lights.append(
+            PunctualLight(
+                type=ldef["type"],
+                position=(float(scaled_pos[0]), float(scaled_pos[1]), float(scaled_pos[2])),
+                direction=(float(ldir_w[0]), float(ldir_w[1]), float(ldir_w[2])),
+                color=ldef["color"],
+                intensity=ldef["intensity"],
+                range=scaled_range,
+                inner_cone_angle=ldef["inner_cone_angle"],
+                outer_cone_angle=ldef["outer_cone_angle"],
+                name=ldef["name"],
+            )
+        )
+
+    asset = GlbAsset(raw_parts, lights=tuple(built_lights))
+    if return_lights:
+        return asset, built_lights
+    return asset

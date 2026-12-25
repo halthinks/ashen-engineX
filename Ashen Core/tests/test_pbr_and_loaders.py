@@ -14,6 +14,9 @@ import zlib
 from ashen_core import (
     Camera,
     EnvironmentMap,
+    GlbAsset,
+    MAX_PUNCTUAL_LIGHTS,
+    PunctualLight,
     UVTransform,
     load_environment,
     load_exr,
@@ -160,7 +163,7 @@ class PbrAndLoaderTests(unittest.TestCase):
     def test_version_and_pbr_sequence(self):
         import ashen_core
         from ashen_core import render_sequence
-        self.assertEqual(ashen_core.__version__, "0.2.2")
+        self.assertEqual(ashen_core.__version__, "0.2.3")
         scene = Scene(pbr=True, exposure=1.1)
         scene.add(box(1.0, 1.0, 1.0), Material("#d6a856", roughness=0.25, metallic=0.9, clearcoat=0.5))
         with tempfile.TemporaryDirectory() as tmp, Renderer(96, 64, shadow_size=128, samples=1) as renderer:
@@ -1113,6 +1116,179 @@ class PbrAndLoaderTests(unittest.TestCase):
                 img_sh = renderer.render(sc_sh, cam_sh)
                 # Floor right of x=0 (under TEXCOORD_1 alpha=0 hole) is lit; floor left of x=0 is shadowed
                 self.assertGreater(int(img_sh[70, 86].mean()), int(img_sh[70, 42].mean()) + 40)
+
+    def test_punctual_lights_directional_point_and_spot_pbr_and_classic(self):
+        # Matte white receiver floor spanning [-3, 3] x [-3, 3] at z=0 (top at z=0.0) with zero-radiance HDR env map
+        floor_mesh = box(6.0, 6.0, 0.2)
+        floor_mat = Material("#f2f2f2", roughness=0.75, metallic=0.0, clearcoat=0.45, clearcoat_roughness=0.1)
+        dark_env = EnvironmentMap.from_array(np.zeros((4, 8, 3), dtype=np.float32))
+        cam = Camera.look_at((0.0, -0.02, 5.2), (0.0, 0.0, 0.0), fov=56.0)
+
+        with Renderer(128, 128, shadow_size=256, samples=1) as renderer:
+            # 1) Point light on left (-1.4, 0, 0.9) with finite range=2.1m: left side bright red, right side outside range -> strictly 0!
+            sc_pt = Scene(
+                sun=Sun(direction=(0.0, 0.0, 1.0), power=0.0),
+                ambient=0.0, fog=0.0, horizon=(0.0, 0.0, 0.0), zenith=(0.0, 0.0, 0.0),
+                pbr=True, fill_power=0.0, env_map=dark_env, env_background=False,
+                lights=[PunctualLight.point((-1.4, 0.0, 0.9), color=(1.0, 0.08, 0.05), intensity=10.0, range=2.1)],
+            )
+            sc_pt.add(floor_mesh, floor_mat, position=(0.0, 0.0, -0.2))
+            img_pt = renderer.render(sc_pt, cam)
+            left_red = int(img_pt[64, 34, 0])
+            right_out_of_range = int(img_pt[64, 102, 0])
+            self.assertGreater(left_red, 120)
+            self.assertEqual(right_out_of_range, 0)
+
+            # 2) Tight Spot light at (1.3, 0.0, 1.6) aiming straight down (0, 0, -1) with outerConeAngle=0.34 rad:
+            #    spot pool radius on z=0 is 1.6 * tan(0.34) ~= 0.57m around x=+1.3, leaving center/left strictly 0!
+            sc_sp = Scene(
+                sun=Sun(direction=(0.0, 0.0, 1.0), power=0.0),
+                ambient=0.0, fog=0.0, horizon=(0.0, 0.0, 0.0), zenith=(0.0, 0.0, 0.0),
+                pbr=True, fill_power=0.0, env_map=dark_env, env_background=False,
+                lights=[
+                    PunctualLight.spot(
+                        (1.3, 0.0, 1.6),
+                        (0.0, 0.0, -1.0),
+                        color=(0.05, 1.0, 0.15),
+                        intensity=18.0,
+                        inner_cone_angle=0.10,
+                        outer_cone_angle=0.34,
+                    )
+                ],
+            )
+            sc_sp.add(floor_mesh, floor_mat, position=(0.0, 0.0, -0.2))
+            img_sp = renderer.render(sc_sp, cam)
+            spot_center_green = int(img_sp[64, 92, 1])
+            outside_cone_left = int(img_sp[64, 36, 1])
+            self.assertGreater(spot_center_green, 130)
+            self.assertEqual(outside_cone_left, 0)
+
+            # 3) Directional PunctualLight shining downward-right (0.6, 0.0, -0.8) in BOTH PBR and classic (pbr=False) modes
+            dir_light = PunctualLight.directional((0.6, 0.0, -0.8), color="#3388ff", intensity=3.5)
+            for use_pbr in (True, False):
+                sc_dir = Scene(
+                    sun=Sun(direction=(0.0, 0.0, 1.0), power=0.0),
+                    ambient=0.0, fog=0.0, horizon=(0.0, 0.0, 0.0), zenith=(0.0, 0.0, 0.0),
+                    pbr=use_pbr, fill_power=0.0,
+                    lights=[dir_light],
+                )
+                sc_dir.add(floor_mesh, floor_mat, position=(0.0, 0.0, -0.2))
+                img_dir = renderer.render(sc_dir, cam)
+                self.assertGreater(int(img_dir[64, 64, 2]), int(img_dir[64, 64, 0]) + 60)
+
+    def test_load_glb_khr_lights_punctual_transforms_y_up_and_add_asset(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            # Build a Y-up glTF 2.0 scene with a floor mesh (XZ plane at y=0 -> Z-up XY plane at z=0)
+            # and three KHR_lights_punctual nodes:
+            #   - Light 0 (directional): rotated -90 deg about +X so local -Z (0, 0, -1) points along -Y in glTF -> -Z in Ashen Z-up!
+            #   - Light 1 (point): at glTF (-1.5, 1.1, 0.0) -> Ashen Z-up (-1.5, 0.0, 1.1)
+            #   - Light 2 (spot): at glTF (1.5, 1.5, 0.0), rotated -90 deg about +X -> Ashen Z-up (1.5, 0.0, 1.5) aiming (0, 0, -1)
+            positions = np.array(
+                [[-3.0, 0.0, -3.0], [3.0, 0.0, -3.0], [3.0, 0.0, 3.0], [-3.0, 0.0, 3.0]],
+                dtype=np.float32,
+            )
+            normals = np.array([[0.0, 1.0, 0.0]] * 4, dtype=np.float32)
+            # Winding in Y-up: (0, 2, 1), (0, 3, 2) has +Y normal -> +Z normal after y_up_to_z_up
+            indices = np.array([0, 2, 1, 0, 3, 2], dtype=np.uint16)
+            pos_b, nrm_b, idx_b = positions.tobytes(), normals.tobytes(), indices.tobytes()
+            pad = b"\x00" * ((4 - len(idx_b) % 4) % 4)
+            bin_blob = pos_b + nrm_b + idx_b + pad
+
+            s45 = math.sqrt(0.5)
+            gltf = {
+                "asset": {"version": "2.0"},
+                "extensionsUsed": ["KHR_lights_punctual"],
+                "extensionsRequired": ["KHR_lights_punctual"],
+                "extensions": {
+                    "KHR_lights_punctual": {
+                        "lights": [
+                            {"name": "KeyDir", "type": "directional", "color": [0.1, 0.1, 1.0], "intensity": 0.6},
+                            {"name": "LeftRedPoint", "type": "point", "color": [1.0, 0.05, 0.05], "intensity": 12.0, "range": 2.3},
+                            {
+                                "name": "RightGreenSpot",
+                                "type": "spot",
+                                "color": [0.05, 1.0, 0.1],
+                                "intensity": 20.0,
+                                "range": 4.0,
+                                "spot": {"innerConeAngle": 0.12, "outerConeAngle": 0.42},
+                            },
+                        ]
+                    }
+                },
+                "scene": 0,
+                "scenes": [{"nodes": [0, 1, 2, 3]}],
+                "nodes": [
+                    {"mesh": 0},
+                    {"rotation": [-s45, 0.0, 0.0, s45], "extensions": {"KHR_lights_punctual": {"light": 0}}},
+                    {"translation": [-1.5, 1.1, 0.0], "extensions": {"KHR_lights_punctual": {"light": 1}}},
+                    {
+                        "translation": [1.5, 1.5, 0.0],
+                        "rotation": [-s45, 0.0, 0.0, s45],
+                        "extensions": {"KHR_lights_punctual": {"light": 2}},
+                    },
+                ],
+                "meshes": [{"primitives": [{"attributes": {"POSITION": 0, "NORMAL": 1}, "indices": 2, "material": 0}]}],
+                "materials": [{"pbrMetallicRoughness": {"baseColorFactor": [0.92, 0.92, 0.92, 1.0], "metallicFactor": 0.0, "roughnessFactor": 0.7}}],
+                "bufferViews": [
+                    {"buffer": 0, "byteOffset": 0, "byteLength": len(pos_b)},
+                    {"buffer": 0, "byteOffset": len(pos_b), "byteLength": len(nrm_b)},
+                    {"buffer": 0, "byteOffset": len(pos_b) + len(nrm_b), "byteLength": len(idx_b)},
+                ],
+                "accessors": [
+                    {"bufferView": 0, "componentType": 5126, "count": 4, "type": "VEC3"},
+                    {"bufferView": 1, "componentType": 5126, "count": 4, "type": "VEC3"},
+                    {"bufferView": 2, "componentType": 5123, "count": 6, "type": "SCALAR"},
+                ],
+                "buffers": [{"byteLength": len(bin_blob)}],
+            }
+            jb = json.dumps(gltf).encode("utf-8")
+            jb += b" " * ((4 - len(jb) % 4) % 4)
+            glb_path = Path(tmp) / "punctual_lights.glb"
+            glb_path.write_bytes(
+                struct.pack("<4sII", b"glTF", 2, 12 + 8 + len(jb) + 8 + len(bin_blob))
+                + struct.pack("<II", len(jb), 0x4E4F534A) + jb
+                + struct.pack("<II", len(bin_blob), 0x004E4942) + bin_blob
+            )
+
+            parts = load_glb(glb_path, y_up_to_z_up=True)
+            self.assertIsInstance(parts, list)
+            self.assertIsInstance(parts, GlbAsset)
+            self.assertEqual(len(parts), 1)
+            self.assertEqual(len(parts.lights), 3)
+
+            l_dir, l_pt, l_sp = parts.lights
+            self.assertEqual(l_dir.type, "directional")
+            self.assertTrue(np.allclose(l_dir.direction, (0.0, 0.0, -1.0), atol=1e-5))
+            self.assertEqual(l_pt.type, "point")
+            self.assertTrue(np.allclose(l_pt.position, (-1.5, 0.0, 1.1), atol=1e-5))
+            self.assertAlmostEqual(l_pt.range, 2.3, places=5)
+            self.assertEqual(l_sp.type, "spot")
+            self.assertTrue(np.allclose(l_sp.position, (1.5, 0.0, 1.5), atol=1e-5))
+            self.assertTrue(np.allclose(l_sp.direction, (0.0, 0.0, -1.0), atol=1e-5))
+
+            # Verify return_lights=True and center+scale propagation
+            parts_scaled, lights_scaled = load_glb(glb_path, scale=0.5, center=True, return_lights=True)
+            self.assertEqual(len(parts_scaled), 1)
+            self.assertEqual(len(lights_scaled), 3)
+            self.assertTrue(np.allclose(lights_scaled[1].position, (-0.75, 0.0, 0.55), atol=1e-5))
+            self.assertAlmostEqual(lights_scaled[1].range, 1.15, places=5)
+
+            # Render via scene.add_asset(..., rotation=(0,0,180)) which rotates left red (-X) to (+X) and right green (+X) to (-X)!
+            with Renderer(128, 128, shadow_size=256, samples=1) as renderer:
+                cam = Camera.look_at((0.0, -0.02, 5.2), (0.0, 0.0, 0.0), fov=56.0)
+                sc = Scene(
+                    sun=Sun(direction=(0.0, 0.0, 1.0), power=0.0),
+                    ambient=0.0, fog=0.0, horizon=(0.0, 0.0, 0.0), zenith=(0.0, 0.0, 0.0),
+                    pbr=True, fill_power=0.0,
+                )
+                sc.add_asset(parts, rotation=(0.0, 0.0, 180.0))
+                self.assertEqual(len(sc.lights), 3)
+                img = renderer.render(sc, cam)
+                # After 180 deg Z rotation: left side (-X, col ~34) has green spotlight; right side (+X, col ~94) has red point light; middle has blue directional!
+                self.assertGreater(int(img[64, 34, 1]), int(img[64, 34, 0]) + 70)
+                self.assertGreater(int(img[64, 94, 0]), int(img[64, 94, 1]) + 70)
+                self.assertGreater(int(img[64, 64, 2]), 35)
+
 
 if __name__ == "__main__":
     unittest.main()
