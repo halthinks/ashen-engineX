@@ -431,6 +431,92 @@ class ParserHardeningTests(unittest.TestCase):
                 r.render(Scene(env_background="yes"), cam)
 
 
+    def test_khr_clearcoat_emissive_strength_texcoord1_and_extensions_required_guards(self):
+        p = np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], dtype=np.float32)
+        n = np.array([[0.0, 0.0, 1.0]] * 3, dtype=np.float32)
+        with self.assertRaises(ValueError):
+            Mesh(p, n, uvs1=np.zeros((2, 2), dtype=np.float32))
+        with self.assertRaises(ValueError):
+            Mesh(p, n, uvs1=np.array([[0.0, 0.0], [float("nan"), 0.0], [1.0, 1.0]], dtype=np.float32))
+        with self.assertRaises(ValueError):
+            Material("#ffffff", clearcoat_roughness=1.2)
+        with self.assertRaises(ValueError):
+            Material("#ffffff", clearcoat_roughness=True)
+        with self.assertRaises(ValueError):
+            Material("#ffffff", clearcoat_normal_scale=-0.1)
+        with self.assertRaises(ValueError):
+            Material("#ffffff", occlusion_uv_set=2)
+        with self.assertRaises(ValueError):
+            Material("#ffffff", clearcoat_uv_set=True)
+
+        pos = p.tobytes()
+        with tempfile.TemporaryDirectory() as tmp:
+            # Unsupported extensionsRequired must fail closed
+            for bad_root in (
+                {"extensionsRequired": ["KHR_draco_mesh_compression"]},
+                {"extensionsRequired": "KHR_texture_transform"},
+                {"extensionsRequired": [123]},
+                {"extensionsUsed": "KHR_texture_transform"},
+            ):
+                p_glb = Path(tmp) / "bad_req.glb"
+                doc = {
+                    "asset": {"version": "2.0"},
+                    "scene": 0, "scenes": [{"nodes": [0]}], "nodes": [{"mesh": 0}],
+                    "meshes": [{"primitives": [{"attributes": {"POSITION": 0}}]}],
+                    "bufferViews": [{"buffer": 0, "byteOffset": 0, "byteLength": len(pos)}],
+                    "accessors": [{"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3"}],
+                }
+                doc.update(bad_root)
+                p_glb.write_bytes(_pack_glb(doc, pos))
+                with self.assertRaises(ValueError):
+                    load_glb(p_glb)
+
+            # Malformed KHR_materials_clearcoat and KHR_materials_emissive_strength payloads
+            for bad_mat_ext in (
+                "not_an_object",
+                {"KHR_materials_clearcoat": "bad"},
+                {"KHR_materials_clearcoat": {"clearcoatFactor": -0.1}},
+                {"KHR_materials_clearcoat": {"clearcoatFactor": 1.2}},
+                {"KHR_materials_clearcoat": {"clearcoatFactor": True}},
+                {"KHR_materials_clearcoat": {"clearcoatRoughnessFactor": -0.05}},
+                {"KHR_materials_clearcoat": {"clearcoatRoughnessFactor": 1.5}},
+                {"KHR_materials_clearcoat": {"clearcoatRoughnessFactor": float("nan")}},
+                {"KHR_materials_emissive_strength": "bad"},
+                {"KHR_materials_emissive_strength": {"emissiveStrength": -1.0}},
+                {"KHR_materials_emissive_strength": {"emissiveStrength": True}},
+                {"KHR_materials_emissive_strength": {"emissiveStrength": float("inf")}},
+            ):
+                p_glb = Path(tmp) / "bad_mat_ext.glb"
+                p_glb.write_bytes(_pack_glb({
+                    "asset": {"version": "2.0"},
+                    "scene": 0, "scenes": [{"nodes": [0]}], "nodes": [{"mesh": 0}],
+                    "materials": [{"extensions": bad_mat_ext}],
+                    "meshes": [{"primitives": [{"attributes": {"POSITION": 0}, "material": 0}]}],
+                    "bufferViews": [{"buffer": 0, "byteOffset": 0, "byteLength": len(pos)}],
+                    "accessors": [{"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3"}],
+                }, pos))
+                with self.assertRaises(ValueError):
+                    load_glb(p_glb)
+
+            # Malformed TEXCOORD_1 count mismatch and invalid signed int8 componentType
+            uv_short = np.zeros((2, 2), dtype=np.float32).tobytes()
+            p_uv = Path(tmp) / "bad_uv1.glb"
+            p_uv.write_bytes(_pack_glb({
+                "asset": {"version": "2.0"},
+                "scene": 0, "scenes": [{"nodes": [0]}], "nodes": [{"mesh": 0}],
+                "meshes": [{"primitives": [{"attributes": {"POSITION": 0, "TEXCOORD_1": 1}}]}],
+                "bufferViews": [
+                    {"buffer": 0, "byteOffset": 0, "byteLength": len(pos)},
+                    {"buffer": 0, "byteOffset": len(pos), "byteLength": len(uv_short)},
+                ],
+                "accessors": [
+                    {"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3"},
+                    {"bufferView": 1, "componentType": 5126, "count": 2, "type": "VEC2"},
+                ],
+            }, pos + uv_short))
+            with self.assertRaises(ValueError):
+                load_glb(p_uv)
+
 class RendererAndPipelineHardeningTests(unittest.TestCase):
     def test_renderer_geometry_and_backend_guards(self):
         with self.assertRaises(ValueError):
@@ -501,6 +587,8 @@ class RendererAndPipelineHardeningTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             work = Path(tmp) / "work"
             work.mkdir()
+            with patch.object(ss.sys, "platform", "linux"), patch.object(ss, "preflight", return_value={"platform": "linux"}, create=False):
+                pass
             with patch.object(ss.sys, "platform", "linux"), patch.object(ss, "preflight", return_value=({"platform": "linux"}, None)):
                 with self.assertRaises(ValueError):
                     ss.prepare(work, None, [], Path(tmp) / "missing_wheels", download=False)
