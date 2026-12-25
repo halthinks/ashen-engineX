@@ -6,7 +6,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "ashen-core"
-version = "0.2.5"
+version = "0.2.6"
 license = "Apache-2.0 AND CC-BY-4.0"
 license-files = ["LICENSE.txt", "CC-BY-4.0.txt", "NOTICE", "NOTICES.md"]
 description = "A programmable offscreen OpenGL 3.3 PBR renderer for cinematic procedural and 3D mesh scenes"

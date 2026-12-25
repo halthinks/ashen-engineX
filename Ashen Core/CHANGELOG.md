@@ -1,3 +1,24 @@
+# Changelog
+
+## v0.2.6 (2026-12-25)
+
+Universal cross-platform Apple Silicon / Intel macOS (`darwin` `CGL` OpenGL 4.1 Core, CPython `3.10`–`3.15+`), headless Linux (`EGL` / `X11` / `OSMesa`), and Windows (`WGL`) release of **Ashen Engine X** (`ashen-core 0.2.6`), adding ratified Khronos glTF 2.0 `KHR_materials_volume` (Beer-Lambert volumetric glass absorption), `KHR_materials_iridescence` (Belcour & Barla thin-film Airy interference), `KHR_materials_unlit`, and the 4K ProRes 422 Velvet, Volume Crystal, Iridescence & Clearcoat Metal showcase (`examples/velvet_volume_iridescence_4k_prores.py`) within OpenGL 3.3 / 4.1 Core's 16-sampler hardware ceiling.
+
+### Highlights
+- **glTF 2.0 `KHR_materials_volume` Beer-Lambert Volumetric Absorption (`Material.thickness*`, `Material.attenuation_*`, `load_glb()`, `surface.frag`)**:
+  - Parses and fail-closed validates `thicknessFactor` (`>= 0`), linear `.g`-channel `thicknessTexture` (with independent `TEXCOORD_0`/`TEXCOORD_1` and `KHR_texture_transform`), positive `attenuationDistance`, and linear `attenuationColor` (`[0, 1]^3`), scaling `thicknessFactor` automatically across node and instance transforms and registering `"KHR_materials_volume"` in `SUPPORTED_GLTF_EXTENSIONS`.
+  - Computes internal Snell-refracted slab path length `d_path = thickness / max(cos(theta_t), 0.2)`, thickness-proportional `scene_grab_map` screen-space refraction offset, and Beer-Lambert transmittance `exp(-sigma_t * d_path)` where `sigma_t = -ln(attenuationColor) / attenuationDistance`.
+- **glTF 2.0 `KHR_materials_iridescence` & `KHR_materials_unlit` (`Material.iridescence*`, `Material.unlit`, `load_glb()`, `surface.frag`)**:
+  - Implements Belcour & Barla (2017) / Khronos spectral thin-film Airy interference (`iridescenceFactor` `[0, 1]`, `iridescenceIor >= 1.0`, `iridescenceThicknessMinimum`/`Maximum` in nm, `.r`-channel `iridescenceTexture`, and `.g`-channel `iridescenceThicknessTexture`) across direct sun/fill lights, `KHR_lights_punctual` lights, and HDR/studio IBL with `1 - max(F)` energy conservation.
+  - Implements ratified `KHR_materials_unlit` (`Material.unlit = True`), outputting exact sRGB `baseColor` independent of scene lighting while honoring `OPAQUE` / `MASK` / `BLEND` alpha modes.
+- **16-Sampler Hardware Ceiling & Universal macOS (`darwin` Apple Silicon M-series `CGL`) + Linux + Windows Portability**:
+  - Packs `(clearcoatTexture.r, clearcoatRoughnessTexture.g)` on unit `9`, `(iridescenceTexture.r, iridescenceThicknessTexture.g)` on unit `10`, and `(transmissionTexture.r, thicknessTexture.g)` on unit `12` alongside RGBA sheen (`14`) and specular (`15`), keeping total fragment samplers strictly at `16` (`0..15`) (`GL_MAX_TEXTURE_IMAGE_UNITS == 16` on Apple macOS OpenGL 4.1 Core) with 16 independent per-slot UV transforms (`uv_mat[16]`).
+  - Adds first-class 64-bit macOS (`darwin` `arm64`/`x86_64`, CPython `3.10`–`3.15+`) support in `Renderer` (`cgl` auto-selection), `first_shot.py`, `safe_setup.py`, `cli.py` (CPython 3.15 `argparse` help-format compatibility), and `scripts/verify_release.sh`.
+- **4K UHD Velvet, Beer-Lambert Volume Crystal, Thin-Film Iridescence & Clearcoat Metal Showcase (`examples/velvet_volume_iridescence_4k_prores.py`)**:
+  - Self-contained HDR studio + 11-extension binary `.glb` showcase rendering 4K UHD (`3840x2160`) 10-bit 4:2:2 Apple ProRes 422 `.mov` and BT.709 H.264 `.mp4`.
+- **Verification & Cross-Platform Hardware Proof**:
+  - **73/73 passing tests** (`64` unit/PBR/loader/red-team tests, `3` ordered-pass tests, `6` manifest integrity tests) verified end-to-end on both **Apple Silicon M6 macOS (`darwin` `arm64`, `OpenGL 4.1 APPLE-23.1.1`, Python `3.15.0`)** and **Linux NVIDIA Tesla T4 GPU (`EGL`, `OpenGL 3.3.0 NVIDIA 595.112.07`, Python `3.13.5`)**.
+
 # Ashen Core 0.2.5 (ashen-engineX)
 
 glTF 2.0 `KHR_materials_sheen` (Charlie microfiber cloth BRDF) and `KHR_materials_specular` (dielectric F0/F90 tinting and anti-reflective masking) release built on Ashen Core 0.2.4:

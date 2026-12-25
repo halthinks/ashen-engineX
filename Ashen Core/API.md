@@ -73,6 +73,6 @@ The surface pipeline draws directional depth, a sky background and opaque/alpha-
 
 The directional shadow target stores depth and a two-channel half-float caster slope for each texel. At the default 1536² this adds 9 MiB of nominal texture storage. Nine comparisons preserve the directional cast and correct for sloping geometry.
 
-## Ordered passes · 0.2.5 (unchanged from 0.1.0rc6)
+## Ordered passes · 0.2.6 (unchanged from 0.1.0rc6)
 
 Only for trusted Python code. The optional ashen_core.ordered_v1 module has VERSION 1. Use render(renderer, pack, jobs) with a single-sample Renderer and a list of (non-negative integer frame, fresh PNG path) pairs. Set pack.version to 1. Supply uniquely named prepare and stages callables. bind(host) receives the context, resolved display and keep(resource) for release. prepare runs once. For each Sample(seconds, dx, dy) returned by pack.samples(frame), stages draw in order, leaving RGB on the display. The module averages top-down RGB8 captures, rounds and writes one PNG per job. It returns a trace. See test_ordered.py in the source for a working example. This exposes the graphics context directly. A separate world can add its own rendering and dependencies. The four examples need neither.

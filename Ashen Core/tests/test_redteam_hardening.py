@@ -703,8 +703,8 @@ class RendererAndPipelineHardeningTests(unittest.TestCase):
                 Material("#ffffff", specular_color=bad_spec_col)
         # Valid HDR specular_color > 1.0 and hex sheen_color are accepted
         m_ok = Material("#222222", sheen_color="#3388ff", sheen_roughness=0.4, specular=0.8, specular_color=(2.0, 1.5, 1.0))
-        self.assertEqual(len(m_ok.effective_uv_transforms()), 13)
-        self.assertEqual(len(m_ok.effective_uv_sets()), 13)
+        self.assertEqual(len(m_ok.effective_uv_transforms()), 16)
+        self.assertEqual(len(m_ok.effective_uv_sets()), 16)
 
         # GLB extension parser fail-closed checks
         pos = np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], dtype="<f4").tobytes()
@@ -745,6 +745,47 @@ class RendererAndPipelineHardeningTests(unittest.TestCase):
                 p_bad.write_bytes(_make_glb(bad_ext))
                 with self.assertRaises(ValueError):
                     load_glb(p_bad)
+
+
+    def test_volume_unlit_iridescence_and_macos_redteam_validation(self):
+        import importlib.util
+        from unittest.mock import patch
+
+        # Material fail-closed guards for volume, unlit, and iridescence
+        with self.assertRaises(ValueError):
+            Material("#ffffff", thickness=-0.1)
+        with self.assertRaises(ValueError):
+            Material("#ffffff", attenuation_distance=0.0)
+        with self.assertRaises(ValueError):
+            Material("#ffffff", attenuation_distance=-2.0)
+        with self.assertRaises(ValueError):
+            Material("#ffffff", attenuation_distance=True)
+        with self.assertRaises(ValueError):
+            Material("#ffffff", attenuation_color=(1.2, 0.5, 0.5))
+        with self.assertRaises(ValueError):
+            Material("#ffffff", unlit=1)
+        with self.assertRaises(ValueError):
+            Material("#ffffff", iridescence=1.1)
+        with self.assertRaises(ValueError):
+            Material("#ffffff", iridescence_ior=0.95)
+        with self.assertRaises(ValueError):
+            Material("#ffffff", iridescence_thickness_min=-1.0)
+        with self.assertRaises(ValueError):
+            Material("#ffffff", iridescence_thickness_max=float("nan"))
+
+        # macOS safe_setup local_folder accepts /private/tmp or /tmp real directories while rejecting leaf symlinks
+        core_dir = Path(__file__).resolve().parents[1]
+        spec = importlib.util.spec_from_file_location("safe_setup_mac", core_dir / "safe_setup.py")
+        ss = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(ss)
+        with tempfile.TemporaryDirectory() as tmp:
+            real_d = Path(tmp) / "wheels_real"
+            real_d.mkdir()
+            sym_d = Path(tmp) / "wheels_link"
+            sym_d.symlink_to(real_d)
+            self.assertTrue(ss.local_folder(real_d).is_dir())
+            with self.assertRaises(ValueError):
+                ss.local_folder(sym_d)
 
 
 if __name__ == "__main__":

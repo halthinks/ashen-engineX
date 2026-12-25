@@ -14,7 +14,7 @@ import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parent
-EXPECTED = "adab04da30796a2e24e71f9bb23701ec9004329b5deb28276251180084fcacfb"
+EXPECTED = "066871c4b83228441ccae1fa3257ccfdaefda309374c9ee0cc5604826df2ec37"
 
 
 _ALLOWED_EGG_INFO_FILES = frozenset({
@@ -81,7 +81,7 @@ def target_ok():
         return (sys.version_info[:2] == (3, 14) and sys.version_info.micro >= 10
                 and sys.version_info.releaselevel == "final"
                 and arch in ("amd64", "x86_64"))
-    if sys.platform.startswith("linux"):
+    if sys.platform.startswith("linux") or sys.platform == "darwin":
         return sys.version_info >= (3, 10) and arch in ("amd64", "x86_64", "aarch64", "arm64")
     return False
 
@@ -119,7 +119,7 @@ def start(out=None, wheels=None, verify_only=False, download=False, stage_only=F
     if verify_only:
         return
     if not target_ok():
-        raise ValueError("Requires Windows x64 (CPython 3.14.10+) or 64-bit Linux (CPython 3.10+).")
+        raise ValueError("Requires Windows x64 (CPython 3.14.10+), 64-bit Linux (CPython 3.10+), or 64-bit macOS (CPython 3.10+).")
     if (wheels is not None) == download:
         raise ValueError("Choose --wheelhouse with local wheels, or --download only after consent.")
     if stage_only and not download:
@@ -179,7 +179,7 @@ def start(out=None, wheels=None, verify_only=False, download=False, stage_only=F
     (work / "temp").mkdir()
     run("01-env", sys.executable, "-m", "venv", work / "env")
     pip = ["-m", "pip", "--no-cache-dir", "--isolated", "--no-input", "--disable-pip-version-check"]
-    if sys.platform.startswith("linux"):
+    if sys.platform.startswith("linux") or sys.platform == "darwin":
         if stage_only:
             raise ValueError("--stage-only is only used with the Windows binary locks.")
         if wheels is not None:

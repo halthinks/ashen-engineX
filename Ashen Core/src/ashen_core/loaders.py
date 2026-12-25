@@ -1,8 +1,9 @@
-# Added in 2026 by halthinks (ashen-engineX 0.2.5): hardened OBJ, STL, binary glTF 2.0 (GLB + TANGENT VEC4 + TEXCOORD_1 + KHR_texture_transform + KHR_materials_clearcoat + KHR_materials_emissive_strength + KHR_materials_ior + KHR_materials_transmission + KHR_materials_sheen + KHR_materials_specular + KHR_lights_punctual), and HDR (.hdr / .exr) loaders.
+# Added in 2026 by halthinks (ashen-engineX 0.2.6): hardened OBJ, STL, binary glTF 2.0 (GLB + TANGENT VEC4 + TEXCOORD_1 + KHR_texture_transform + KHR_materials_clearcoat + KHR_materials_emissive_strength + KHR_materials_ior + KHR_materials_transmission + KHR_materials_sheen + KHR_materials_specular + KHR_lights_punctual), and HDR (.hdr / .exr) loaders.
 """Native 3D mesh and HDR environment map loaders for Ashen Core (OBJ, STL, GLB, HDR, EXR)."""
 from __future__ import annotations
 
 import base64
+from dataclasses import replace as _dc_replace
 import binascii
 import io
 import json
@@ -46,6 +47,9 @@ SUPPORTED_GLTF_EXTENSIONS = frozenset({
     "KHR_materials_transmission",
     "KHR_materials_sheen",
     "KHR_materials_specular",
+    "KHR_materials_volume",
+    "KHR_materials_unlit",
+    "KHR_materials_iridescence",
     "KHR_lights_punctual",
 })
 
@@ -1198,6 +1202,20 @@ def load_glb(
         spec_tex = spec_col_tex = None
         spec_uv = spec_col_uv = None
         spec_tc = spec_col_tc = 0
+        thick_val = 0.0
+        thick_tex = None
+        thick_uv = None
+        thick_tc = 0
+        atten_dist = None
+        atten_col = (1.0, 1.0, 1.0)
+        is_unlit = False
+        irid_val = 0.0
+        irid_ior = 1.3
+        irid_thick_min = 100.0
+        irid_thick_max = 400.0
+        irid_tex = irid_thick_tex = None
+        irid_uv = irid_thick_uv = None
+        irid_tc = irid_thick_tc = 0
 
         if "extensions" in m:
             ext = m["extensions"]
@@ -1305,12 +1323,71 @@ def load_glb(
                 spec_tex, spec_uv, spec_tc = _texture_for(sp.get("specularTexture"), "specularTexture")
                 spec_col_tex, spec_col_uv, spec_col_tc = _texture_for(sp.get("specularColorTexture"), "specularColorTexture")
 
+            if "KHR_materials_volume" in ext:
+                vol = ext["KHR_materials_volume"]
+                if not isinstance(vol, dict):
+                    raise ValueError("GLB KHR_materials_volume must be an object")
+                raw_th = vol.get("thicknessFactor", 0.0)
+                if isinstance(raw_th, bool) or not isinstance(raw_th, (int, float)) or not math.isfinite(float(raw_th)) or float(raw_th) < 0.0:
+                    raise ValueError("GLB KHR_materials_volume.thicknessFactor must be finite and nonnegative")
+                thick_val = float(raw_th)
+                thick_tex, thick_uv, thick_tc = _texture_for(vol.get("thicknessTexture"), "thicknessTexture")
+                if "attenuationDistance" in vol and vol["attenuationDistance"] is not None:
+                    raw_ad = vol["attenuationDistance"]
+                    if isinstance(raw_ad, bool) or not isinstance(raw_ad, (int, float)) or not math.isfinite(float(raw_ad)) or float(raw_ad) <= 0.0:
+                        raise ValueError("GLB KHR_materials_volume.attenuationDistance must be a finite positive number")
+                    atten_dist = float(raw_ad)
+                raw_ac = vol.get("attenuationColor", [1.0, 1.0, 1.0])
+                if (
+                    not isinstance(raw_ac, (list, tuple))
+                    or len(raw_ac) != 3
+                    or any(
+                        isinstance(c, bool)
+                        or not isinstance(c, (int, float))
+                        or not math.isfinite(float(c))
+                        or not (0.0 <= float(c) <= 1.0)
+                        for c in raw_ac
+                    )
+                ):
+                    raise ValueError("GLB KHR_materials_volume.attenuationColor must contain 3 finite numbers in [0, 1]")
+                atten_col = (float(raw_ac[0]), float(raw_ac[1]), float(raw_ac[2]))
+
+            if "KHR_materials_unlit" in ext:
+                unl = ext["KHR_materials_unlit"]
+                if not isinstance(unl, dict):
+                    raise ValueError("GLB KHR_materials_unlit must be an object")
+                is_unlit = True
+
+            if "KHR_materials_iridescence" in ext:
+                ir = ext["KHR_materials_iridescence"]
+                if not isinstance(ir, dict):
+                    raise ValueError("GLB KHR_materials_iridescence must be an object")
+                raw_if = ir.get("iridescenceFactor", 0.0)
+                if isinstance(raw_if, bool) or not isinstance(raw_if, (int, float)) or not math.isfinite(float(raw_if)) or not (0.0 <= float(raw_if) <= 1.0):
+                    raise ValueError("GLB KHR_materials_iridescence.iridescenceFactor must be finite and lie in [0, 1]")
+                irid_val = float(raw_if)
+                raw_iior = ir.get("iridescenceIor", 1.3)
+                if isinstance(raw_iior, bool) or not isinstance(raw_iior, (int, float)) or not math.isfinite(float(raw_iior)) or float(raw_iior) < 1.0:
+                    raise ValueError("GLB KHR_materials_iridescence.iridescenceIor must be finite and >= 1.0")
+                irid_ior = float(raw_iior)
+                raw_itmin = ir.get("iridescenceThicknessMinimum", 100.0)
+                if isinstance(raw_itmin, bool) or not isinstance(raw_itmin, (int, float)) or not math.isfinite(float(raw_itmin)) or float(raw_itmin) < 0.0:
+                    raise ValueError("GLB KHR_materials_iridescence.iridescenceThicknessMinimum must be finite and nonnegative")
+                irid_thick_min = float(raw_itmin)
+                raw_itmax = ir.get("iridescenceThicknessMaximum", 400.0)
+                if isinstance(raw_itmax, bool) or not isinstance(raw_itmax, (int, float)) or not math.isfinite(float(raw_itmax)) or float(raw_itmax) < 0.0:
+                    raise ValueError("GLB KHR_materials_iridescence.iridescenceThicknessMaximum must be finite and nonnegative")
+                irid_thick_max = float(raw_itmax)
+                irid_tex, irid_uv, irid_tc = _texture_for(ir.get("iridescenceTexture"), "iridescenceTexture")
+                irid_thick_tex, irid_thick_uv, irid_thick_tc = _texture_for(ir.get("iridescenceThicknessTexture"), "iridescenceThicknessTexture")
+
         explicit_uvs = [
             u
             for u in (
                 base_uv, mr_uv, norm_uv, em_uv, occ_uv,
                 cc_uv, cc_rough_uv, cc_norm_uv, trans_uv,
                 sheen_col_uv, sheen_rough_uv, spec_col_uv, spec_uv,
+                thick_uv, irid_uv, irid_thick_uv,
             )
             if u is not None
         ]
@@ -1376,6 +1453,23 @@ def load_glb(
             specular_color_uv_transform=spec_col_uv if spec_col_tex is not None else None,
             specular_uv_set=spec_tc if spec_tex is not None else 0,
             specular_color_uv_set=spec_col_tc if spec_col_tex is not None else 0,
+            thickness=thick_val,
+            thickness_texture=thick_tex,
+            thickness_uv_transform=thick_uv if thick_tex is not None else None,
+            thickness_uv_set=thick_tc if thick_tex is not None else 0,
+            attenuation_distance=atten_dist,
+            attenuation_color=atten_col,
+            unlit=is_unlit,
+            iridescence=irid_val,
+            iridescence_ior=irid_ior,
+            iridescence_thickness_min=irid_thick_min,
+            iridescence_thickness_max=irid_thick_max,
+            iridescence_texture=irid_tex,
+            iridescence_thickness_texture=irid_thick_tex,
+            iridescence_uv_transform=irid_uv if irid_tex is not None else None,
+            iridescence_thickness_uv_transform=irid_thick_uv if irid_thick_tex is not None else None,
+            iridescence_uv_set=irid_tc if irid_tex is not None else 0,
+            iridescence_thickness_uv_set=irid_thick_tc if irid_thick_tex is not None else 0,
         )
         decoded_materials[idx] = built
         return built
@@ -1478,7 +1572,12 @@ def load_glb(
             total_vertices += added
             if total_vertices > MAX_MESH_VERTICES:
                 raise ValueError(f"GLB total expanded vertex count {total_vertices} exceeds limit {MAX_MESH_VERTICES}")
-            collected.append((pos_w, idx, nrm_w, uv_w, uv1_w, tan_w, _mat_for(prim.get("material"))))
+            mat_inst = _mat_for(prim.get("material"))
+            if mat_inst.thickness > 0.0:
+                vol_scale = float(abs(linear_det) ** (1.0 / 3.0)) * float(scale)
+                if abs(vol_scale - 1.0) > 1e-6:
+                    mat_inst = _dc_replace(mat_inst, thickness=mat_inst.thickness * vol_scale)
+            collected.append((pos_w, idx, nrm_w, uv_w, uv1_w, tan_w, mat_inst))
 
     def _visit(node_idx: int, parent_mat: np.ndarray, depth: int = 0) -> None:
         nonlocal visits

@@ -1,4 +1,4 @@
-# Ashen Core · 0.2.5 (ashen-engineX fork of 0.1.0rc6)
+# Ashen Core · 0.2.6 (ashen-engineX fork of 0.1.0rc6)
 
 Copyright 2026 Nick
 
@@ -6,9 +6,9 @@ Ashen Engine was created and directed by Nick, with AI-assisted development.
 
 ## Apache License, Version 2.0
 
-The Apache License, Version 2.0 applies to Nick’s eligible original contributions to the engine, ordered passes, shaders, launcher, scripts, tests, build and source configuration, the four examples (Meridian House, Colonnade, Courtyard and Mobile), editable scene and shot templates, and original guide and notice prose in both locations. See the [complete licence](LICENSE.txt), [official text](https://www.apache.org/licenses/LICENSE-2.0.txt) and the NOTICE file. Supplied as is, without warranties or conditions except as the licence or law requires. No trade mark grant beyond the licence. This edition revises setup, viewing, guidance, notices and verification references. Viewing copies use the existing, separately installed Pillow dependency. No codec binary is included. In upstream 0.1.0rc6 the rendering logic was unchanged; fork modifications in ashen-engineX 0.2.5 are itemized below.
+The Apache License, Version 2.0 applies to Nick’s eligible original contributions to the engine, ordered passes, shaders, launcher, scripts, tests, build and source configuration, the four examples (Meridian House, Colonnade, Courtyard and Mobile), editable scene and shot templates, and original guide and notice prose in both locations. See the [complete licence](LICENSE.txt), [official text](https://www.apache.org/licenses/LICENSE-2.0.txt) and the NOTICE file. Supplied as is, without warranties or conditions except as the licence or law requires. No trade mark grant beyond the licence. This edition revises setup, viewing, guidance, notices and verification references. Viewing copies use the existing, separately installed Pillow dependency. No codec binary is included. In upstream 0.1.0rc6 the rendering logic was unchanged; fork modifications in ashen-engineX 0.2.6 are itemized below.
 
-## Fork modifications (ashen-engineX · 0.2.5)
+## Fork modifications (ashen-engineX · 0.2.6)
 
 Modified in 2026 by `halthinks` ([halthinks/ashen-engineX](https://github.com/halthinks/ashen-engineX)) from Ashen Core `0.1.0rc6` under the Apache License, Version 2.0:
 
@@ -42,4 +42,4 @@ Use windows-build.lock and windows-runtime.lock. Version lists, lock values, che
 
 These wheels are installed separately. Retain their original licences, copyright, component and attribution notices including vendored libraries, codecs and compiler runtimes. See each wheel’s .dist-info and bundled notices. Review the full upstream conditions before redistributing dependencies. Python and its components retain their own terms. No interpreter, third-party wheel, encoder or driver is supplied.
 
-[What can I do?](WHAT_CAN_I_DO.md) · Upstream 0.1.0rc6 questions or reports: support@ashenengine.com · Fork (`ashen-engineX` 0.2.5) issues: https://github.com/halthinks/ashen-engineX/issues. Omit personal details, credentials and private logs.
+[What can I do?](WHAT_CAN_I_DO.md) · Upstream 0.1.0rc6 questions or reports: support@ashenengine.com · Fork (`ashen-engineX` 0.2.6) issues: https://github.com/halthinks/ashen-engineX/issues. Omit personal details, credentials and private logs.

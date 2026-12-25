@@ -1,6 +1,6 @@
 # Setup and recovery · Windows x64 · 0.1.0rc6
 
-> **Upstream baseline note:** This guide documents the locked Windows x64 `0.1.0rc6` workflow (12 original core tests). For `ashen-engineX 0.2.5` headless Linux EGL setup and full release verification (`scripts/verify_release.sh`), see the root `LINUX.md`.
+> **Upstream baseline note:** This guide documents the locked Windows x64 `0.1.0rc6` workflow (12 original core tests). For `ashen-engineX 0.2.6` headless Linux EGL setup and full release verification (`scripts/verify_release.sh`), see the root `LINUX.md`.
 
 These are reference steps for a trusted local assistant. Use [AGENTS.md](AGENTS.md) for the conversation. Explain the next visible result in ordinary words and wait for each necessary permission. Do not give beginners a list of commands.
 

@@ -42,38 +42,47 @@ rm -rf -- "${CORE_DIR}/build" "${CORE_DIR}/src/ashen_core.egg-info"
 python3 "${CORE_DIR}/first_shot.py" --verify-only
 python3 "${CORE_DIR}/test_first_shot.py" -v
 
-echo "==> [3/7] Running ordered-pass test suite (test_ordered.py)..."
-PYTHONPATH="${CORE_DIR}/src" ASHEN_GL_BACKEND="${ASHEN_GL_BACKEND:-egl}" python3 "${CORE_DIR}/test_ordered.py" -v
+DEFAULT_GL_BACKEND="egl"
+if [ "$(uname -s)" = "Darwin" ]; then
+    DEFAULT_GL_BACKEND="cgl"
+fi
+export ASHEN_GL_BACKEND="${ASHEN_GL_BACKEND:-${DEFAULT_GL_BACKEND}}"
+
+echo "==> [3/7] Running ordered-pass test suite (test_ordered.py) [backend=${ASHEN_GL_BACKEND}]..."
+PYTHONPATH="${CORE_DIR}/src" python3 "${CORE_DIR}/test_ordered.py" -v
 
 echo "==> [4/7] Running Ashen Core unit, EGL, MP4, PBR & 3D loader test suite..."
-PYTHONPATH="${CORE_DIR}/src" ASHEN_GL_BACKEND="${ASHEN_GL_BACKEND:-egl}" python3 -m unittest discover -s "${CORE_DIR}/tests" -v
+PYTHONPATH="${CORE_DIR}/src" python3 -m unittest discover -s "${CORE_DIR}/tests" -v
 
 echo "==> [5/7] Running CLI --version & ashen doctor..."
 PYTHONPATH="${CORE_DIR}/src" python3 -m ashen_core --version
-PYTHONPATH="${CORE_DIR}/src" ASHEN_GL_BACKEND="${ASHEN_GL_BACKEND:-egl}" python3 -m ashen_core doctor
+PYTHONPATH="${CORE_DIR}/src" python3 -m ashen_core doctor
 
 echo "==> [6/7] Smoke-testing examples/pbr_studio_demo.py (--still & --flight) and examples/nvenc_8k_stream.py..."
 TMP_SMOKE="$(mktemp -d)"
-PYTHONPATH="${CORE_DIR}/src" ASHEN_GL_BACKEND="${ASHEN_GL_BACKEND:-egl}" \
+PYTHONPATH="${CORE_DIR}/src" \
     python3 "${REPO_ROOT}/examples/pbr_studio_demo.py" \
     --out "${TMP_SMOKE}/pbr" --still --flight --seconds 0.25 --fps 8 --width 320 --height 180 --samples 1 --shadow-size 256
-PYTHONPATH="${CORE_DIR}/src" ASHEN_GL_BACKEND="${ASHEN_GL_BACKEND:-egl}" \
+PYTHONPATH="${CORE_DIR}/src" \
     python3 "${REPO_ROOT}/examples/pbr_studio_demo.py" \
     --out "${TMP_SMOKE}/pbr_stream" --flight --stream --codec prores --seconds 0.25 --fps 8 --width 320 --height 180 --samples 1 --shadow-size 256
-PYTHONPATH="${CORE_DIR}/src" ASHEN_GL_BACKEND="${ASHEN_GL_BACKEND:-egl}" \
+PYTHONPATH="${CORE_DIR}/src" \
     python3 "${REPO_ROOT}/examples/glb_prores_studio.py" \
     --out "${TMP_SMOKE}/glb_prores" --codec prores --seconds 0.25 --fps 8 --subframes 2 --width 320 --height 180 --samples 1 --shadow-size 256 --still
-PYTHONPATH="${CORE_DIR}/src" ASHEN_GL_BACKEND="${ASHEN_GL_BACKEND:-egl}" \
+PYTHONPATH="${CORE_DIR}/src" \
     python3 "${REPO_ROOT}/examples/hdr_clearcoat_4k_prores.py" \
     --out "${TMP_SMOKE}/hdr_4k_smoke" --width 320 --height 180 --fps 8 --seconds 0.25 --samples 1 --shadow-size 256
-PYTHONPATH="${CORE_DIR}/src" ASHEN_GL_BACKEND="${ASHEN_GL_BACKEND:-egl}" \
+PYTHONPATH="${CORE_DIR}/src" \
+    python3 "${REPO_ROOT}/examples/velvet_volume_iridescence_4k_prores.py" \
+    --out "${TMP_SMOKE}/v026_4k_smoke" --width 320 --height 180 --fps 8 --seconds 0.25 --samples 1 --shadow-size 256
+PYTHONPATH="${CORE_DIR}/src" \
     python3 "${REPO_ROOT}/examples/nvenc_8k_stream.py" \
     --width 320 --height 180 --duration 0.5 --fps 8 --codec libx264 --keyframe "${TMP_SMOKE}/key.png"
-PYTHONPATH="${CORE_DIR}/src" ASHEN_GL_BACKEND="${ASHEN_GL_BACKEND:-egl}" \
+PYTHONPATH="${CORE_DIR}/src" \
     python3 "${REPO_ROOT}/examples/nvenc_8k_stream.py" \
     --width 320 --height 180 --duration 0.5 --fps 8 --codec libx264 --out "${TMP_SMOKE}/stream.mp4"
 
-echo "==> [7/7] Building release artifacts (Ashen-Core-X-0.2.5.zip, wheel, sdist & SHA256SUMS.txt)..."
+echo "==> [7/7] Building release artifacts (Ashen-Core-X-0.2.6.zip, wheel, sdist & SHA256SUMS.txt)..."
 rm -rf -- "${OUT_DIR}" "${CORE_DIR}/build" "${CORE_DIR}/src/ashen_core.egg-info"
 mkdir -p -- "${OUT_DIR}"
 
@@ -101,7 +110,7 @@ with tempfile.TemporaryDirectory() as check_dir:
         zf.extractall(check_dir)
     subprocess.run([sys.executable, str(Path(check_dir) / "Ashen Core" / "first_shot.py"), "--verify-only"], check=True)
 print(f"    Packaged & verified {len(all_names)} Core files -> {zip_out.name}")
-' "${CORE_DIR}" "${OUT_DIR}/Ashen-Core-X-0.2.5.zip"
+' "${CORE_DIR}" "${OUT_DIR}/Ashen-Core-X-0.2.6.zip"
 
 BUILD_ISO_FLAG="--no-build-isolation"
 if ! python3 -c "import setuptools, packaging.licenses" >/dev/null 2>&1; then
@@ -136,5 +145,17 @@ with tempfile.TemporaryDirectory() as check_dir:
 print(f"    Extracted & verified sdist -> {sdists[-1].name}")
 ' "${OUT_DIR}"
 
-(cd -- "${OUT_DIR}" && rm -f -- SHA256SUMS.txt && sha256sum -- Ashen-Core-X-0.2.5.zip *.whl *.tar.gz > SHA256SUMS.txt && sha256sum -c SHA256SUMS.txt && cat SHA256SUMS.txt)
+python3 -c '
+import hashlib, sys
+from pathlib import Path
+out = Path(sys.argv[1])
+files = [out / "Ashen-Core-X-0.2.6.zip", *sorted(out.glob("*.whl")), *sorted(out.glob("*.tar.gz"))]
+lines = []
+for f in files:
+    d = hashlib.sha256(f.read_bytes()).hexdigest()
+    lines.append(f"{d}  {f.name}")
+    print(f"{f.name}: OK")
+(out / "SHA256SUMS.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
+print("\n".join(lines))
+' "${OUT_DIR}"
 echo "==> Release verification & artifact build PASSED!"

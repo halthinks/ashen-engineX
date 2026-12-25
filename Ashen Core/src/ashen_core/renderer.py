@@ -1,4 +1,4 @@
-# Modified in 2026 by halthinks (ashen-engineX 0.2.5) from Ashen Core 0.1.0rc6:
+# Modified in 2026 by halthinks (ashen-engineX 0.2.6) from Ashen Core 0.1.0rc6:
 # added headless Linux EGL/X11/OSMesa context selection, device_index, VEC4 tangent attributes, KHR_materials_ior/transmission opaque-grab refraction, KHR_materials_sheen/specular 16-sampler RGBA packing, PBR/texture/UVTransform/EnvironmentMap/PunctualLight bindings, and matrix/lifecycle hardening.
 """Offscreen OpenGL pipeline. All targets belong to one Renderer."""
 from contextlib import ExitStack
@@ -50,15 +50,19 @@ def _create_context(require=330, backend=None, device_index=None):
 
     def _try(name):
         kwargs = {"require": require}
-        # glcontext selects X11/GLX on Linux when backend is omitted and rejects backend="x11".
-        if name and name not in ("default", "x11"):
+        # glcontext selects X11/GLX on Linux and native Apple CGL on macOS when backend is omitted.
+        if name and name not in ("default", "x11", "cgl"):
             kwargs["backend"] = name
         if name == "egl" and idx is not None:
             kwargs["device_index"] = idx
-        return gl.create_standalone_context(**kwargs), (name or "default")
+        label = "cgl" if (name == "cgl" or (sys.platform == "darwin" and name in ("", "default"))) else (name or "default")
+        return gl.create_standalone_context(**kwargs), label
 
     if requested and requested != "auto":
         return _try(requested)
+
+    if sys.platform == "darwin":
+        return _try("cgl")
 
     if not sys.platform.startswith("linux"):
         return _try("default")
@@ -92,6 +96,91 @@ _ALPHA_MODE_IDS = {"OPAQUE": 0, "MASK": 1, "BLEND": 2}
 _LIGHT_TYPE_IDS = {"directional": 0.0, "point": 1.0, "spot": 2.0}
 _ZERO_VEC4 = (0.0, 0.0, 0.0, 0.0)
 _MAX_SORTED_BLEND_TRIS = 250_000
+
+
+_CLIP_PLANES = (
+    (1.0, 0.0, 0.0, 0.99999),
+    (-1.0, 0.0, 0.0, 0.99999),
+    (0.0, 1.0, 0.0, 0.99999),
+    (0.0, -1.0, 0.0, 0.99999),
+    (0.0, 0.0, 1.0, 0.99999),
+    (0.0, 0.0, -1.0, 0.99999),
+)
+
+
+def _clip_vertices_to_frustum(vertices: np.ndarray, matrix: np.ndarray) -> np.ndarray:
+    """Pre-clip straddling triangles in homogeneous clip space for software GL rasterizers."""
+    n_tris = len(vertices) // 3
+    if n_tris == 0:
+        return vertices
+    pts64 = vertices[:, :3].astype(np.float64)
+    m64 = np.asarray(matrix, dtype=np.float64)
+    clip = pts64 @ m64[:, :3].T + m64[:, 3]
+    tri_clip = clip.reshape(n_tris, 3, 4)
+    w = tri_clip[:, :, 3]
+    margin_w = w * 0.99999
+    inside = (
+        np.all(w > 1e-6, axis=1)
+        & np.all(np.abs(tri_clip[:, :, 0]) <= margin_w, axis=1)
+        & np.all(np.abs(tri_clip[:, :, 1]) <= margin_w, axis=1)
+        & np.all(np.abs(tri_clip[:, :, 2]) <= margin_w, axis=1)
+    )
+    if np.all(inside):
+        return vertices
+    outside = (
+        np.all(margin_w + tri_clip[:, :, 0] < 0.0, axis=1)
+        | np.all(margin_w - tri_clip[:, :, 0] < 0.0, axis=1)
+        | np.all(margin_w + tri_clip[:, :, 1] < 0.0, axis=1)
+        | np.all(margin_w - tri_clip[:, :, 1] < 0.0, axis=1)
+        | np.all(margin_w + tri_clip[:, :, 2] < 0.0, axis=1)
+        | np.all(margin_w - tri_clip[:, :, 2] < 0.0, axis=1)
+    )
+    cols = vertices.shape[1]
+    tris_f4 = vertices.reshape(n_tris, 3, cols)
+    kept_inside = tris_f4[inside]
+    straddle_idx = np.flatnonzero(~inside & ~outside)
+    clipped_tris = []
+    if len(straddle_idx):
+        tris64 = vertices.astype(np.float64).reshape(n_tris, 3, cols)
+        for tid in straddle_idx:
+            poly = [(tris64[tid, k], tri_clip[tid, k]) for k in range(3)]
+            for px, py, pz, pw in _CLIP_PLANES:
+                if len(poly) < 3:
+                    poly = []
+                    break
+                nxt = []
+                plen = len(poly)
+                for i in range(plen):
+                    v1, c1 = poly[i]
+                    v2, c2 = poly[(i + 1) % plen]
+                    d1 = px * c1[0] + py * c1[1] + pz * c1[2] + pw * c1[3]
+                    d2 = px * c2[0] + py * c2[1] + pz * c2[2] + pw * c2[3]
+                    if d1 >= 0.0:
+                        nxt.append((v1, c1))
+                    if (d1 >= 0.0) != (d2 >= 0.0):
+                        denom = d1 - d2
+                        alpha = 0.5 if abs(denom) < 1e-15 else min(max(d1 / denom, 0.0), 1.0)
+                        vm = v1 + alpha * (v2 - v1)
+                        nlen = float(np.linalg.norm(vm[3:6]))
+                        if nlen > 1e-12:
+                            vm[3:6] /= nlen
+                        if cols >= 14 and abs(vm[13]) >= 0.5:
+                            tlen = float(np.linalg.norm(vm[10:13]))
+                            if tlen > 1e-12:
+                                vm[10:13] /= tlen
+                        cm = c1 + alpha * (c2 - c1)
+                        nxt.append((vm, cm))
+                poly = nxt
+            for i in range(1, len(poly) - 1):
+                clipped_tris.append(np.stack((poly[0][0], poly[i][0], poly[i + 1][0]), axis=0).astype("f4"))
+    parts = []
+    if len(kept_inside):
+        parts.append(kept_inside.reshape(-1, cols))
+    if clipped_tris:
+        parts.append(np.concatenate(clipped_tris, axis=0))
+    if not parts:
+        return np.empty((0, cols), dtype="f4")
+    return np.ascontiguousarray(np.concatenate(parts, axis=0), dtype="f4")
 
 
 def _geometry_batches(scene):
@@ -156,6 +245,9 @@ def _geometry_batches(scene):
         trans_factor = float(mat.transmission)
         ior_val = float(mat.ior)
         f0_val = float(mat.dielectric_f0())
+        inst_vol_scale = float(abs(np.linalg.det(transform)) ** (1.0 / 3.0))
+        eff_thickness = float(mat.thickness) * inst_vol_scale
+        vol_atten = mat.volume_attenuation_coeff()
         slot_texs = (
             mat.base_texture,
             mat.metallic_roughness_texture,
@@ -170,6 +262,9 @@ def _geometry_batches(scene):
             mat.sheen_roughness_texture,
             mat.specular_color_texture,
             mat.specular_texture,
+            mat.thickness_texture,
+            mat.iridescence_texture,
+            mat.iridescence_thickness_texture,
         )
         eff_uvs = mat.effective_uv_transforms()
         eff_sets = mat.effective_uv_sets()
@@ -198,8 +293,14 @@ def _geometry_batches(scene):
             float(mat.sheen_roughness),
             float(mat.specular),
             tuple(float(c) for c in mat.specular_color),
+            eff_thickness,
+            vol_atten,
+            int(mat.unlit),
+            float(mat.iridescence),
+            float(mat.iridescence_ior),
+            (float(mat.iridescence_thickness_min), float(mat.iridescence_thickness_max)),
         )
-        is_transmissive = trans_factor > 0.0 and float(mat.metallic) < 1.0 and ior_val != 0.0
+        is_transmissive = (not mat.unlit) and trans_factor > 0.0 and float(mat.metallic) < 1.0 and ior_val != 0.0
         if mode_id == 2 or is_transmissive:
             centroid = pos.mean(axis=0).astype('f8')
             blend_items.append((chunk, tex_key, centroid))
@@ -293,6 +394,7 @@ class Renderer:
             ctx, used_backend = _create_context(require=330, backend=backend, device_index=device_index)
             self.ctx = self._keep(ctx)
             self.backend = used_backend
+            self._needs_frustum_preclip = "Apple Software Renderer" in str(ctx.info.get("GL_RENDERER", ""))
             if max(width, height, shadow_size) > ctx.info["GL_MAX_TEXTURE_SIZE"] or samples > ctx.max_samples and samples != 1:
                 raise ValueError("target exceeds device limits; reduce dimensions, samples or shadow size")
             shaders = files("ashen_core").joinpath("shaders")
@@ -379,6 +481,7 @@ class Renderer:
 
             uploaded_textures: dict[TextureMap, gl.Texture] = {}
             packed_rgba_textures: dict[tuple[TextureMap | None, TextureMap | None], gl.Texture] = {}
+            packed_rg_textures: dict[tuple[TextureMap | None, TextureMap | None], gl.Texture] = {}
 
             def get_gl_texture(tmap: TextureMap | None) -> gl.Texture:
                 if tmap is None:
@@ -438,6 +541,46 @@ class Renderer:
                 else:
                     gtex.filter = (gl.LINEAR, gl.LINEAR)
                 packed_rgba_textures[pair_key] = gtex
+                return gtex
+
+            def get_packed_rg_texture(r_tm: TextureMap | None, g_tm: TextureMap | None) -> gl.Texture:
+                if r_tm is None and g_tm is None:
+                    return self.white_texture
+                if r_tm is g_tm or g_tm is None:
+                    return get_gl_texture(r_tm)
+                if r_tm is None:
+                    return get_gl_texture(g_tm)
+                pair_key = (r_tm, g_tm)
+                cached_rg = packed_rg_textures.get(pair_key)
+                if cached_rg is not None:
+                    return cached_rg
+                w = max(r_tm.width, g_tm.width)
+                h = max(r_tm.height, g_tm.height)
+                if max(w, h) > max_tex:
+                    raise ValueError(f"Packed RG TextureMap ({w}x{h}) exceeds GL_MAX_TEXTURE_SIZE ({max_tex})")
+                rgb = np.full((h, w, 3), 255, dtype=np.uint8)
+                r_arr = np.frombuffer(r_tm.data, dtype=np.uint8).reshape(r_tm.height, r_tm.width, r_tm.channels)[:, :, 0]
+                if (r_tm.width, r_tm.height) != (w, h):
+                    r_arr = np.asarray(
+                        Image.fromarray(r_arr, mode="L").resize((w, h), Image.Resampling.BILINEAR),
+                        dtype=np.uint8,
+                    )
+                g_arr = np.frombuffer(g_tm.data, dtype=np.uint8).reshape(g_tm.height, g_tm.width, g_tm.channels)[:, :, 1]
+                if (g_tm.width, g_tm.height) != (w, h):
+                    g_arr = np.asarray(
+                        Image.fromarray(g_arr, mode="L").resize((w, h), Image.Resampling.BILINEAR),
+                        dtype=np.uint8,
+                    )
+                rgb[:, :, 0] = r_arr
+                rgb[:, :, 1] = g_arr
+                gtex = own(ctx.texture((w, h), 3, np.ascontiguousarray(rgb).tobytes(), alignment=1))
+                gtex.repeat_x = gtex.repeat_y = True
+                if w > 1 or h > 1:
+                    gtex.build_mipmaps()
+                    gtex.filter = (gl.LINEAR_MIPMAP_LINEAR, gl.LINEAR)
+                else:
+                    gtex.filter = (gl.LINEAR, gl.LINEAR)
+                packed_rg_textures[pair_key] = gtex
                 return gtex
 
             env_gl_tex = self.white_texture
@@ -500,13 +643,30 @@ class Renderer:
                     slot_texs, norm_scale, cc_norm_scale, occ_strength,
                     mode_id, eff_alpha, eff_cutoff, ior_val, f0_val, trans_factor,
                     packed_uvs, active_uv_sets, sheen_col, sheen_rough, spec_val, spec_col,
+                    eff_thickness, vol_atten, is_unlit, irid_val, irid_ior, irid_thick_range,
                 ) = tex_key
                 (
                     base_tm, mr_tm, norm_tm, em_tm, occ_tm,
                     cc_tm, cc_rough_tm, cc_norm_tm, trans_tm,
                     sheen_col_tm, sheen_rough_tm, spec_col_tm, spec_tm,
+                    thick_tm, irid_tm, irid_thick_tm,
                 ) = slot_texs
-                gl_texs = tuple(get_gl_texture(tm) for tm in slot_texs[:9])
+                # 16-sampler budget (0..15):
+                # 3..7 = base, mr, norm, emissive, occ
+                # 9 = clearcoat_map (R=cc, G=cc_rough), 10 = iridescence_map (R=irid, G=irid_thick),
+                # 11 = clearcoat_normal_map, 12 = transmission_map (R=trans, G=thickness),
+                # 14 = sheen_map (RGB=sheen_col, A=sheen_rough), 15 = specular_map (RGB=spec_col, A=spec)
+                gl_texs = (
+                    get_gl_texture(base_tm),
+                    get_gl_texture(mr_tm),
+                    get_gl_texture(norm_tm),
+                    get_gl_texture(em_tm),
+                    get_gl_texture(occ_tm),
+                    get_packed_rg_texture(cc_tm, cc_rough_tm),
+                    get_packed_rg_texture(irid_tm, irid_thick_tm),
+                    get_gl_texture(cc_norm_tm),
+                    get_packed_rg_texture(trans_tm, thick_tm),
+                )
                 sheen_gl = get_packed_rgba_texture(sheen_col_tm, sheen_rough_tm)
                 spec_gl = get_packed_rgba_texture(spec_col_tm, spec_tm)
                 flags = (
@@ -528,25 +688,37 @@ class Renderer:
                     int(spec_col_tm is not None),
                     int(spec_tm is not None),
                 )
+                trans_vol_flags = (
+                    int(trans_tm is not None),
+                    int(thick_tm is not None),
+                )
+                irid_flags = (
+                    int(irid_tm is not None),
+                    int(irid_thick_tm is not None),
+                )
                 has_occ = int(occ_tm is not None)
-                has_trans_tex = int(trans_tm is not None)
                 uv_mats = [p[:4] for p in packed_uvs]
                 uv_offs = [p[4:] for p in packed_uvs]
                 uv_sets = list(active_uv_sets)
                 return (
-                    gl_texs, flags, coat_flags, has_occ, has_trans_tex,
+                    gl_texs, flags, coat_flags, has_occ, trans_vol_flags,
                     norm_scale, cc_norm_scale, occ_strength,
                     mode_id, eff_alpha, eff_cutoff, ior_val, f0_val, trans_factor,
                     uv_mats, uv_offs, uv_sets,
                     sheen_gl, spec_gl, sheen_flags, spec_flags,
                     sheen_col, sheen_rough, spec_val, spec_col,
+                    eff_thickness, vol_atten, is_unlit,
+                    irid_flags, irid_val, irid_ior, irid_thick_range,
                 )
 
             opaque_calls = []
             for vertices, tex_key in opaque_batches:
-                buf = own(ctx.buffer(vertices.tobytes()))
-                vao = own(ctx.vertex_array(program, [(buf, _VERTEX_FORMAT, *_VERTEX_ATTRS)]))
-                opaque_calls.append((vao, *_bind_state(tex_key)))
+                if self._needs_frustum_preclip:
+                    opaque_calls.append((None, vertices, *_bind_state(tex_key)))
+                else:
+                    buf = own(ctx.buffer(vertices.tobytes()))
+                    vao = own(ctx.vertex_array(program, [(buf, _VERTEX_FORMAT, *_VERTEX_ATTRS)]))
+                    opaque_calls.append((vao, None, *_bind_state(tex_key)))
 
             prepared_blends = []
             for vertices, tex_key, centroid in blend_items:
@@ -567,7 +739,7 @@ class Renderer:
                                 ("fill_power", float(scene.fill_power)),
                                 ("base_color_map", 3), ("metallic_roughness_map", 4),
                                 ("normal_map", 5), ("emissive_map", 6), ("occlusion_map", 7),
-                                ("env_map", 8), ("clearcoat_map", 9), ("clearcoat_roughness_map", 10),
+                                ("env_map", 8), ("clearcoat_map", 9), ("iridescence_map", 10),
                                 ("clearcoat_normal_map", 11), ("transmission_map", 12), ("scene_grab_map", 13), ("sheen_map", 14), ("specular_map", 15),
                                 ("has_scene_grab", 0), ("grab_max_mip", 0.0),
                                 ("has_env_map", has_env), ("env_background_on", use_env_sky),
@@ -624,12 +796,14 @@ class Renderer:
             any_transmissive_blend = any(st[13] > 0.0 for _, _, st in prepared_blends)
 
             def _apply_call_uniforms(
-                gl_texs, flags, coat_flags, has_occ, has_trans_tex,
+                gl_texs, flags, coat_flags, has_occ, trans_vol_flags,
                 norm_scale, cc_norm_scale, occ_strength,
                 mode_id, eff_alpha, eff_cutoff, ior_val, f0_val, trans_factor,
                 uv_mats, uv_offs, uv_sets,
                 sheen_gl, spec_gl, sheen_flags, spec_flags,
                 sheen_col, sheen_rough, spec_val, spec_col,
+                eff_thickness, vol_atten, is_unlit,
+                irid_flags, irid_val, irid_ior, irid_thick_range,
             ):
                 gl_texs[0].use(3)
                 gl_texs[1].use(4)
@@ -652,8 +826,10 @@ class Renderer:
                     program["spec_tex_flags"].value = spec_flags
                 if "has_occlusion_map" in program:
                     program["has_occlusion_map"].value = has_occ
-                if "has_transmission_map" in program:
-                    program["has_transmission_map"].value = has_trans_tex
+                if "trans_vol_tex_flags" in program:
+                    program["trans_vol_tex_flags"].value = trans_vol_flags
+                if "irid_tex_flags" in program:
+                    program["irid_tex_flags"].value = irid_flags
                 if "normal_scale" in program:
                     program["normal_scale"].value = norm_scale
                 if "clearcoat_normal_scale" in program:
@@ -680,6 +856,18 @@ class Renderer:
                     program["specular_factor"].value = spec_val
                 if "specular_color_factor" in program:
                     program["specular_color_factor"].value = spec_col
+                if "thickness_factor" in program:
+                    program["thickness_factor"].value = eff_thickness
+                if "volume_attenuation" in program:
+                    program["volume_attenuation"].value = vol_atten
+                if "is_unlit" in program:
+                    program["is_unlit"].value = is_unlit
+                if "iridescence_factor" in program:
+                    program["iridescence_factor"].value = irid_val
+                if "iridescence_ior" in program:
+                    program["iridescence_ior"].value = irid_ior
+                if "iridescence_thickness_range" in program:
+                    program["iridescence_thickness_range"].value = irid_thick_range
                 if "uv_mat" in program:
                     program["uv_mat"].value = uv_mats
                 if "uv_off" in program:
@@ -722,9 +910,18 @@ class Renderer:
                     program["mirror_pass"].value = mirrored
                     if "has_scene_grab" in program:
                         program["has_scene_grab"].value = 0
-                    for vao, *state in opaque_calls:
-                        _apply_call_uniforms(*state)
-                        vao.render()
+                    for vao, raw_vertices, *state in opaque_calls:
+                        if vao is None:
+                            clipped = _clip_vertices_to_frustum(raw_vertices, matrix)
+                            if len(clipped) == 0:
+                                continue
+                            cbuf = own(ctx.buffer(clipped.tobytes()))
+                            cvao = own(ctx.vertex_array(program, [(cbuf, _VERTEX_FORMAT, *_VERTEX_ATTRS)]))
+                            _apply_call_uniforms(*state)
+                            cvao.render()
+                        else:
+                            _apply_call_uniforms(*state)
+                            vao.render()
                     if prepared_blends:
                         if any_transmissive_blend and not mirrored:
                             if self.grab_target is None:
@@ -777,6 +974,10 @@ class Renderer:
                                     draw_verts = tris[np.argsort(-d2, kind="stable")].reshape(len(vertices), -1)
                                 else:
                                     draw_verts = vertices
+                                if self._needs_frustum_preclip:
+                                    draw_verts = _clip_vertices_to_frustum(draw_verts, matrix)
+                                    if len(draw_verts) == 0:
+                                        continue
                                 bbuf = own(ctx.buffer(np.ascontiguousarray(draw_verts).tobytes()))
                                 bvao = own(ctx.vertex_array(program, [(bbuf, _VERTEX_FORMAT, *_VERTEX_ATTRS)]))
                                 _apply_call_uniforms(*state)

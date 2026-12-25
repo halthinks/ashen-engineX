@@ -1,4 +1,4 @@
-# Modified in 2026 by halthinks (ashen-engineX 0.2.5) from Ashen Core 0.1.0rc6:
+# Modified in 2026 by halthinks (ashen-engineX 0.2.6) from Ashen Core 0.1.0rc6:
 # added TextureMap, EnvironmentMap, UVTransform, PunctualLight, Mesh.uvs/uvs1/tangents + compute_tangents(), PBR/clearcoat/IOR/transmission/sheen/specular/alpha/UV Material fields, Camera roll, and Scene HDR IBL & KHR_lights_punctual controls.
 """Scene data and coordinate conventions for Ashen Core."""
 from dataclasses import dataclass, field
@@ -398,6 +398,23 @@ class Material:
     specular_color_uv_transform: UVTransform | None = None
     specular_uv_set: int = 0
     specular_color_uv_set: int = 0
+    thickness: float = 0.0
+    thickness_texture: TextureMap | None = None
+    thickness_uv_transform: UVTransform | None = None
+    thickness_uv_set: int = 0
+    attenuation_distance: float | None = None
+    attenuation_color: tuple[float, float, float] | str = (1.0, 1.0, 1.0)
+    unlit: bool = False
+    iridescence: float = 0.0
+    iridescence_ior: float = 1.3
+    iridescence_thickness_min: float = 100.0
+    iridescence_thickness_max: float = 400.0
+    iridescence_texture: TextureMap | None = None
+    iridescence_thickness_texture: TextureMap | None = None
+    iridescence_uv_transform: UVTransform | None = None
+    iridescence_thickness_uv_transform: UVTransform | None = None
+    iridescence_uv_set: int = 0
+    iridescence_thickness_uv_set: int = 0
 
     def __post_init__(self):
         _validate_hex_rgb(self.color, "color")
@@ -415,6 +432,7 @@ class Material:
             (self.transmission, "transmission"),
             (self.sheen_roughness, "sheen_roughness"),
             (self.specular, "specular"),
+            (self.iridescence, "iridescence"),
         ):
             if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val) or not (0.0 <= float(val) <= 1.0):
                 raise ValueError(f"{label} must lie between 0 and 1")
@@ -426,6 +444,29 @@ class Material:
         object.__setattr__(self, "ior", f_ior)
         object.__setattr__(self, "sheen_color", _validate_rgb_factor(self.sheen_color, "sheen_color", clamp_upper=True))
         object.__setattr__(self, "specular_color", _validate_rgb_factor(self.specular_color, "specular_color", clamp_upper=False))
+        object.__setattr__(self, "attenuation_color", _validate_rgb_factor(self.attenuation_color, "attenuation_color", clamp_upper=True))
+        if not isinstance(self.unlit, bool):
+            raise ValueError("unlit must be a bool")
+        for nonneg_val, nonneg_label in (
+            (self.thickness, "thickness"),
+            (self.iridescence_thickness_min, "iridescence_thickness_min"),
+            (self.iridescence_thickness_max, "iridescence_thickness_max"),
+        ):
+            if isinstance(nonneg_val, bool) or not isinstance(nonneg_val, (int, float)) or not math.isfinite(float(nonneg_val)) or float(nonneg_val) < 0.0:
+                raise ValueError(f"{nonneg_label} must be finite and nonnegative")
+            object.__setattr__(self, nonneg_label, float(nonneg_val))
+        if isinstance(self.iridescence_ior, bool) or not isinstance(self.iridescence_ior, (int, float)) or not math.isfinite(float(self.iridescence_ior)) or float(self.iridescence_ior) < 1.0:
+            raise ValueError("iridescence_ior must be a finite number >= 1.0")
+        object.__setattr__(self, "iridescence_ior", float(self.iridescence_ior))
+        if self.attenuation_distance is None:
+            object.__setattr__(self, "attenuation_distance", math.inf)
+        else:
+            if isinstance(self.attenuation_distance, bool) or not isinstance(self.attenuation_distance, (int, float)) or math.isnan(float(self.attenuation_distance)):
+                raise ValueError("attenuation_distance must be a positive number or None/+inf")
+            f_ad = float(self.attenuation_distance)
+            if f_ad <= 0.0:
+                raise ValueError("attenuation_distance must be strictly positive (> 0.0)")
+            object.__setattr__(self, "attenuation_distance", f_ad)
         if isinstance(self.emissive_strength, bool) or not isinstance(self.emissive_strength, (int, float)) or not math.isfinite(self.emissive_strength) or self.emissive_strength < 0:
             raise ValueError("emissive_strength must be finite and nonnegative")
         for scale_val, scale_label in (
@@ -451,6 +492,9 @@ class Material:
             "sheen_roughness_texture",
             "specular_texture",
             "specular_color_texture",
+            "thickness_texture",
+            "iridescence_texture",
+            "iridescence_thickness_texture",
         ):
             object.__setattr__(self, attr, _coerce_texture(getattr(self, attr), attr))
         if not isinstance(self.uv_transform, UVTransform):
@@ -469,6 +513,9 @@ class Material:
             "sheen_roughness_uv_transform",
             "specular_uv_transform",
             "specular_color_uv_transform",
+            "thickness_uv_transform",
+            "iridescence_uv_transform",
+            "iridescence_thickness_uv_transform",
         ):
             uv_val = getattr(self, uv_attr)
             if uv_val is not None and not isinstance(uv_val, UVTransform):
@@ -487,6 +534,9 @@ class Material:
             "sheen_roughness_uv_set",
             "specular_uv_set",
             "specular_color_uv_set",
+            "thickness_uv_set",
+            "iridescence_uv_set",
+            "iridescence_thickness_uv_set",
         ):
             object.__setattr__(self, set_attr, _validate_uv_set(getattr(self, set_attr), set_attr))
 
@@ -496,6 +546,13 @@ class Material:
             return 1.0
         r = (self.ior - 1.0) / (self.ior + 1.0)
         return float(r * r)
+
+    def volume_attenuation_coeff(self) -> tuple[float, float, float]:
+        """Return Beer-Lambert per-unit-distance extinction sigma_t = -ln(attenuation_color) / attenuation_distance."""
+        d = float(self.attenuation_distance)
+        if not math.isfinite(d) or d <= 0.0:
+            return (0.0, 0.0, 0.0)
+        return tuple(-math.log(max(float(c), 1e-6)) / d for c in self.attenuation_color)
 
     def effective_uv_transforms(self) -> tuple[UVTransform, ...]:
         default_uv = self.uv_transform
@@ -513,6 +570,9 @@ class Material:
             self.sheen_roughness_uv_transform if self.sheen_roughness_uv_transform is not None else default_uv,
             self.specular_color_uv_transform if self.specular_color_uv_transform is not None else default_uv,
             self.specular_uv_transform if self.specular_uv_transform is not None else default_uv,
+            self.thickness_uv_transform if self.thickness_uv_transform is not None else default_uv,
+            self.iridescence_uv_transform if self.iridescence_uv_transform is not None else default_uv,
+            self.iridescence_thickness_uv_transform if self.iridescence_thickness_uv_transform is not None else default_uv,
         )
 
     def effective_uv_sets(self) -> tuple[int, ...]:
@@ -530,6 +590,9 @@ class Material:
             self.sheen_roughness_uv_set,
             self.specular_color_uv_set,
             self.specular_uv_set,
+            self.thickness_uv_set,
+            self.iridescence_uv_set,
+            self.iridescence_thickness_uv_set,
         )
 
     def linear_rgb(self):

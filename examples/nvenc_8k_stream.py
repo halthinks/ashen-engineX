@@ -423,7 +423,15 @@ def main() -> None:
         ap.error("--duration must be a finite positive number")
 
     cube_inst = build_procedural_corridor()
-    ctx = moderngl.create_standalone_context(backend="egl")
+    try:
+        from ashen_core.renderer import _create_context
+        ctx, _ = _create_context(require=330)
+    except Exception:
+        import sys
+        if sys.platform.startswith("linux"):
+            ctx = moderngl.create_standalone_context(require=330, backend="egl")
+        else:
+            ctx = moderngl.create_standalone_context(require=330)
     print(f"[GPU] {ctx.info['GL_RENDERER']} | OpenGL {ctx.info['GL_VERSION']} | instances={len(cube_inst):,}", flush=True)
 
     prog_inst = ctx.program(vertex_shader=INSTANCED_VS, fragment_shader=INSTANCED_FS)
