@@ -1,3 +1,10 @@
+# Ashen Core 0.2.5 (ashen-engineX)
+
+glTF 2.0 `KHR_materials_sheen` (Charlie microfiber cloth BRDF) and `KHR_materials_specular` (dielectric F0/F90 tinting and anti-reflective masking) release built on Ashen Core 0.2.4:
+
+- **glTF 2.0 `KHR_materials_sheen` Microfiber Cloth Shading (`Material.sheen_color`, `Material.sheen_roughness`, `sheen_color_texture`, `sheen_roughness_texture`)**: Parses `sheenColorFactor`, `sheenRoughnessFactor`, sRGB `.rgb` `sheenColorTexture`, and linear `.a` `sheenRoughnessTexture` (with independent `TEXCOORD_0`/`TEXCOORD_1` and `KHR_texture_transform`) in `load_glb()`, and evaluates Estevez & Kulla (2017) Charlie microfiber normal distribution, Ashikhmin/Neubelt cloth visibility, and directional-albedo energy-conserving substrate scaling across direct lights, `KHR_lights_punctual`, HDR/studio IBL, and `clearcoat` topcoat layering.
+- **glTF 2.0 `KHR_materials_specular` Dielectric Specular Scaling & Tinting (`Material.specular`, `Material.specular_color`, `specular_texture`, `specular_color_texture`)**: Parses `specularFactor` (`[0, 1]`), nonnegative HDR `specularColorFactor`, linear `.a` `specularTexture`, and sRGB `.rgb` `specularColorTexture` (with independent `TEXCOORD_0`/`TEXCOORD_1` and `KHR_texture_transform`), modulating dielectric `F0 = min(((ior - 1)/(ior + 1))^2 * specularColor, 1.0) * specularFactor` and grazing `F90 = specularFactor` while packing RGBA sampler pairs to stay strictly within OpenGL 3.3 Core's 16-sampler hardware limit (`0..15`).
+
 # Ashen Core 0.2.4 (ashen-engineX)
 
 glTF 2.0 `TANGENT` (`VEC4`) MikkTSpace normal mapping, `KHR_materials_ior`, and `KHR_materials_transmission` dielectric glass refraction release built on Ashen Core 0.2.3:

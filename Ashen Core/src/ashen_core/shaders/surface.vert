@@ -1,5 +1,5 @@
 #version 330
-// Modified in 2026 by halthinks (ashen-engineX 0.2.4) from Ashen Core 0.1.0rc6: added TEXCOORD_0/TEXCOORD_1 UVs, glTF 2.0 VEC4 tangent attribute, clearcoat + clearcoat_roughness, and linear emissive_rgb attributes for Cook-Torrance GGX PBR.
+// Modified in 2026 by halthinks (ashen-engineX 0.2.5) from Ashen Core 0.1.0rc6: added TEXCOORD_0/TEXCOORD_1 UVs, glTF 2.0 VEC4 tangent attribute, clearcoat + clearcoat_roughness, and linear emissive_rgb attributes for Cook-Torrance GGX PBR.
 in vec3 point;
 in vec3 normal;
 in vec2 uv;

@@ -688,5 +688,64 @@ class RendererAndPipelineHardeningTests(unittest.TestCase):
                 Material("#ffffff", transmission=bad_tr)
 
 
+    def test_sheen_and_specular_redteam_validation(self):
+        # Material sheen & specular bounds
+        for bad_scalar in (True, -0.01, 1.01, float("nan"), float("inf")):
+            with self.assertRaises(ValueError):
+                Material("#ffffff", sheen_roughness=bad_scalar)
+            with self.assertRaises(ValueError):
+                Material("#ffffff", specular=bad_scalar)
+        for bad_sheen_col in ("#zzzzzz", (1.2, 0.0, 0.0), (-0.1, 0.0, 0.0), (1.0, 1.0), (True, 0.0, 0.0), (float("nan"), 0.0, 0.0)):
+            with self.assertRaises(ValueError):
+                Material("#ffffff", sheen_color=bad_sheen_col)
+        for bad_spec_col in ("#12345", (-0.01, 1.0, 1.0), (1.0, 1.0, 1.0, 1.0), (False, 1.0, 1.0), (float("inf"), 1.0, 1.0)):
+            with self.assertRaises(ValueError):
+                Material("#ffffff", specular_color=bad_spec_col)
+        # Valid HDR specular_color > 1.0 and hex sheen_color are accepted
+        m_ok = Material("#222222", sheen_color="#3388ff", sheen_roughness=0.4, specular=0.8, specular_color=(2.0, 1.5, 1.0))
+        self.assertEqual(len(m_ok.effective_uv_transforms()), 13)
+        self.assertEqual(len(m_ok.effective_uv_sets()), 13)
+
+        # GLB extension parser fail-closed checks
+        pos = np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], dtype="<f4").tobytes()
+        bin_blob = pos + b"\x00" * ((4 - len(pos) % 4) % 4)
+
+        def _make_glb(ext_dict):
+            g = {
+                "asset": {"version": "2.0"},
+                "scene": 0,
+                "scenes": [{"nodes": [0]}],
+                "nodes": [{"mesh": 0}],
+                "materials": [{"extensions": ext_dict}],
+                "meshes": [{"primitives": [{"attributes": {"POSITION": 0}, "material": 0}]}],
+                "bufferViews": [{"buffer": 0, "byteOffset": 0, "byteLength": len(pos)}],
+                "accessors": [{"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3", "min": [0, 0, 0], "max": [1, 1, 0]}],
+                "buffers": [{"byteLength": len(bin_blob)}],
+            }
+            jb = json.dumps(g).encode("utf-8")
+            jb += b" " * ((4 - len(jb) % 4) % 4)
+            return (
+                struct.pack("<4sII", b"glTF", 2, 12 + 8 + len(jb) + 8 + len(bin_blob))
+                + struct.pack("<II", len(jb), 0x4E4F534A) + jb
+                + struct.pack("<II", len(bin_blob), 0x004E4942) + bin_blob
+            )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            for idx_bad, bad_ext in enumerate([
+                {"KHR_materials_sheen": "not-an-object"},
+                {"KHR_materials_sheen": {"sheenColorFactor": [1.5, 0.0, 0.0]}},
+                {"KHR_materials_sheen": {"sheenColorFactor": [0.5, 0.5]}},
+                {"KHR_materials_sheen": {"sheenRoughnessFactor": -0.2}},
+                {"KHR_materials_specular": []},
+                {"KHR_materials_specular": {"specularFactor": 1.2}},
+                {"KHR_materials_specular": {"specularColorFactor": [-0.1, 1.0, 1.0]}},
+                {"KHR_materials_specular": {"specularColorFactor": [True, 1.0, 1.0]}},
+            ]):
+                p_bad = Path(tmp) / f"bad_{idx_bad}.glb"
+                p_bad.write_bytes(_make_glb(bad_ext))
+                with self.assertRaises(ValueError):
+                    load_glb(p_bad)
+
+
 if __name__ == "__main__":
     unittest.main()

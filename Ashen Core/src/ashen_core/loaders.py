@@ -1,4 +1,4 @@
-# Added in 2026 by halthinks (ashen-engineX 0.2.4): hardened OBJ, STL, binary glTF 2.0 (GLB + TANGENT VEC4 + TEXCOORD_1 + KHR_texture_transform + KHR_materials_clearcoat + KHR_materials_emissive_strength + KHR_materials_ior + KHR_materials_transmission + KHR_lights_punctual), and HDR (.hdr / .exr) loaders.
+# Added in 2026 by halthinks (ashen-engineX 0.2.5): hardened OBJ, STL, binary glTF 2.0 (GLB + TANGENT VEC4 + TEXCOORD_1 + KHR_texture_transform + KHR_materials_clearcoat + KHR_materials_emissive_strength + KHR_materials_ior + KHR_materials_transmission + KHR_materials_sheen + KHR_materials_specular + KHR_lights_punctual), and HDR (.hdr / .exr) loaders.
 """Native 3D mesh and HDR environment map loaders for Ashen Core (OBJ, STL, GLB, HDR, EXR)."""
 from __future__ import annotations
 
@@ -44,6 +44,8 @@ SUPPORTED_GLTF_EXTENSIONS = frozenset({
     "KHR_materials_emissive_strength",
     "KHR_materials_ior",
     "KHR_materials_transmission",
+    "KHR_materials_sheen",
+    "KHR_materials_specular",
     "KHR_lights_punctual",
 })
 
@@ -1186,6 +1188,16 @@ def load_glb(
         trans_tex = None
         trans_uv = None
         trans_tc = 0
+        sheen_col = (0.0, 0.0, 0.0)
+        sheen_rough = 0.0
+        sheen_col_tex = sheen_rough_tex = None
+        sheen_col_uv = sheen_rough_uv = None
+        sheen_col_tc = sheen_rough_tc = 0
+        spec_val = 1.0
+        spec_col = (1.0, 1.0, 1.0)
+        spec_tex = spec_col_tex = None
+        spec_uv = spec_col_uv = None
+        spec_tc = spec_col_tc = 0
 
         if "extensions" in m:
             ext = m["extensions"]
@@ -1243,7 +1255,65 @@ def load_glb(
                         raise ValueError("clearcoatNormalTexture.scale must be finite and nonnegative")
                     cc_norm_scale = float(raw_cns)
 
-        explicit_uvs = [u for u in (base_uv, mr_uv, norm_uv, em_uv, occ_uv, cc_uv, cc_rough_uv, cc_norm_uv, trans_uv) if u is not None]
+            if "KHR_materials_sheen" in ext:
+                sh = ext["KHR_materials_sheen"]
+                if not isinstance(sh, dict):
+                    raise ValueError("GLB KHR_materials_sheen must be an object")
+                raw_scf = sh.get("sheenColorFactor", [0.0, 0.0, 0.0])
+                if (
+                    not isinstance(raw_scf, (list, tuple))
+                    or len(raw_scf) != 3
+                    or any(
+                        isinstance(c, bool)
+                        or not isinstance(c, (int, float))
+                        or not math.isfinite(float(c))
+                        or not (0.0 <= float(c) <= 1.0)
+                        for c in raw_scf
+                    )
+                ):
+                    raise ValueError("GLB KHR_materials_sheen.sheenColorFactor must contain 3 finite numbers in [0, 1]")
+                sheen_col = (float(raw_scf[0]), float(raw_scf[1]), float(raw_scf[2]))
+                raw_srf = sh.get("sheenRoughnessFactor", 0.0)
+                if isinstance(raw_srf, bool) or not isinstance(raw_srf, (int, float)) or not math.isfinite(float(raw_srf)) or not (0.0 <= float(raw_srf) <= 1.0):
+                    raise ValueError("GLB KHR_materials_sheen.sheenRoughnessFactor must be finite and lie in [0, 1]")
+                sheen_rough = float(raw_srf)
+                sheen_col_tex, sheen_col_uv, sheen_col_tc = _texture_for(sh.get("sheenColorTexture"), "sheenColorTexture")
+                sheen_rough_tex, sheen_rough_uv, sheen_rough_tc = _texture_for(sh.get("sheenRoughnessTexture"), "sheenRoughnessTexture")
+
+            if "KHR_materials_specular" in ext:
+                sp = ext["KHR_materials_specular"]
+                if not isinstance(sp, dict):
+                    raise ValueError("GLB KHR_materials_specular must be an object")
+                raw_sf = sp.get("specularFactor", 1.0)
+                if isinstance(raw_sf, bool) or not isinstance(raw_sf, (int, float)) or not math.isfinite(float(raw_sf)) or not (0.0 <= float(raw_sf) <= 1.0):
+                    raise ValueError("GLB KHR_materials_specular.specularFactor must be finite and lie in [0, 1]")
+                spec_val = float(raw_sf)
+                raw_spcf = sp.get("specularColorFactor", [1.0, 1.0, 1.0])
+                if (
+                    not isinstance(raw_spcf, (list, tuple))
+                    or len(raw_spcf) != 3
+                    or any(
+                        isinstance(c, bool)
+                        or not isinstance(c, (int, float))
+                        or not math.isfinite(float(c))
+                        or float(c) < 0.0
+                        for c in raw_spcf
+                    )
+                ):
+                    raise ValueError("GLB KHR_materials_specular.specularColorFactor must contain 3 finite nonnegative numbers")
+                spec_col = (float(raw_spcf[0]), float(raw_spcf[1]), float(raw_spcf[2]))
+                spec_tex, spec_uv, spec_tc = _texture_for(sp.get("specularTexture"), "specularTexture")
+                spec_col_tex, spec_col_uv, spec_col_tc = _texture_for(sp.get("specularColorTexture"), "specularColorTexture")
+
+        explicit_uvs = [
+            u
+            for u in (
+                base_uv, mr_uv, norm_uv, em_uv, occ_uv,
+                cc_uv, cc_rough_uv, cc_norm_uv, trans_uv,
+                sheen_col_uv, sheen_rough_uv, spec_col_uv, spec_uv,
+            )
+            if u is not None
+        ]
         shared_uv = explicit_uvs[0] if explicit_uvs and all(u == explicit_uvs[0] for u in explicit_uvs) else UVTransform()
 
         built = Material(
@@ -1290,6 +1360,22 @@ def load_glb(
             transmission_texture=trans_tex,
             transmission_uv_transform=trans_uv if trans_tex is not None else None,
             transmission_uv_set=trans_tc if trans_tex is not None else 0,
+            sheen_color=sheen_col,
+            sheen_roughness=sheen_rough,
+            sheen_color_texture=sheen_col_tex,
+            sheen_roughness_texture=sheen_rough_tex,
+            sheen_color_uv_transform=sheen_col_uv if sheen_col_tex is not None else None,
+            sheen_roughness_uv_transform=sheen_rough_uv if sheen_rough_tex is not None else None,
+            sheen_color_uv_set=sheen_col_tc if sheen_col_tex is not None else 0,
+            sheen_roughness_uv_set=sheen_rough_tc if sheen_rough_tex is not None else 0,
+            specular=spec_val,
+            specular_color=spec_col,
+            specular_texture=spec_tex,
+            specular_color_texture=spec_col_tex,
+            specular_uv_transform=spec_uv if spec_tex is not None else None,
+            specular_color_uv_transform=spec_col_uv if spec_col_tex is not None else None,
+            specular_uv_set=spec_tc if spec_tex is not None else 0,
+            specular_color_uv_set=spec_col_tc if spec_col_tex is not None else 0,
         )
         decoded_materials[idx] = built
         return built

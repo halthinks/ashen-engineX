@@ -73,7 +73,7 @@ PYTHONPATH="${CORE_DIR}/src" ASHEN_GL_BACKEND="${ASHEN_GL_BACKEND:-egl}" \
     python3 "${REPO_ROOT}/examples/nvenc_8k_stream.py" \
     --width 320 --height 180 --duration 0.5 --fps 8 --codec libx264 --out "${TMP_SMOKE}/stream.mp4"
 
-echo "==> [7/7] Building release artifacts (Ashen-Core-X-0.2.4.zip, wheel, sdist & SHA256SUMS.txt)..."
+echo "==> [7/7] Building release artifacts (Ashen-Core-X-0.2.5.zip, wheel, sdist & SHA256SUMS.txt)..."
 rm -rf -- "${OUT_DIR}" "${CORE_DIR}/build" "${CORE_DIR}/src/ashen_core.egg-info"
 mkdir -p -- "${OUT_DIR}"
 
@@ -101,7 +101,7 @@ with tempfile.TemporaryDirectory() as check_dir:
         zf.extractall(check_dir)
     subprocess.run([sys.executable, str(Path(check_dir) / "Ashen Core" / "first_shot.py"), "--verify-only"], check=True)
 print(f"    Packaged & verified {len(all_names)} Core files -> {zip_out.name}")
-' "${CORE_DIR}" "${OUT_DIR}/Ashen-Core-X-0.2.4.zip"
+' "${CORE_DIR}" "${OUT_DIR}/Ashen-Core-X-0.2.5.zip"
 
 BUILD_ISO_FLAG="--no-build-isolation"
 if ! python3 -c "import setuptools, packaging.licenses" >/dev/null 2>&1; then
@@ -136,5 +136,5 @@ with tempfile.TemporaryDirectory() as check_dir:
 print(f"    Extracted & verified sdist -> {sdists[-1].name}")
 ' "${OUT_DIR}"
 
-(cd -- "${OUT_DIR}" && rm -f -- SHA256SUMS.txt && sha256sum -- Ashen-Core-X-0.2.4.zip *.whl *.tar.gz > SHA256SUMS.txt && sha256sum -c SHA256SUMS.txt && cat SHA256SUMS.txt)
+(cd -- "${OUT_DIR}" && rm -f -- SHA256SUMS.txt && sha256sum -- Ashen-Core-X-0.2.5.zip *.whl *.tar.gz > SHA256SUMS.txt && sha256sum -c SHA256SUMS.txt && cat SHA256SUMS.txt)
 echo "==> Release verification & artifact build PASSED!"

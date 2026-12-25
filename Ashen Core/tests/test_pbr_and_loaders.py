@@ -11,6 +11,7 @@ import io
 from PIL import Image
 import math
 import zlib
+import ashen_core
 from ashen_core import (
     Camera,
     EnvironmentMap,
@@ -163,7 +164,7 @@ class PbrAndLoaderTests(unittest.TestCase):
     def test_version_and_pbr_sequence(self):
         import ashen_core
         from ashen_core import render_sequence
-        self.assertEqual(ashen_core.__version__, "0.2.4")
+        self.assertEqual(ashen_core.__version__, "0.2.5")
         scene = Scene(pbr=True, exposure=1.1)
         scene.add(box(1.0, 1.0, 1.0), Material("#d6a856", roughness=0.25, metallic=0.9, clearcoat=0.5))
         with tempfile.TemporaryDirectory() as tmp, Renderer(96, 64, shadow_size=128, samples=1) as renderer:
@@ -1501,6 +1502,212 @@ class PbrAndLoaderTests(unittest.TestCase):
                 px_10 = int(renderer.render(sc_10, cam)[64, 64].mean())
                 px_24 = int(renderer.render(sc_24, cam)[64, 64].mean())
                 self.assertGreater(px_24, px_10 + 70)
+
+
+    def test_khr_materials_sheen_charlie_cloth_and_textures(self):
+        from PIL import Image
+        import io as _io
+
+        with tempfile.TemporaryDirectory() as tmp:
+            # Left half bright cyan sheen color (alpha=210 -> rough), right half magenta sheen color (alpha=40 -> sharper rim)
+            tex_arr = np.zeros((16, 16, 4), dtype=np.uint8)
+            tex_arr[:, :8, :] = [20, 245, 255, 210]
+            tex_arr[:, 8:, :] = [255, 30, 220, 45]
+            png_buf = _io.BytesIO()
+            Image.fromarray(tex_arr, mode="RGBA").save(png_buf, format="PNG")
+            png_bytes = png_buf.getvalue()
+
+            pos = np.array([[-1.0, -1.0, 0.0], [1.0, -1.0, 0.0], [1.0, 1.0, 0.0], [-1.0, 1.0, 0.0]], dtype="<f4").tobytes()
+            nrm = np.array([[0.0, 0.0, 1.0]] * 4, dtype="<f4").tobytes()
+            uvs = np.array([[0.0, 1.0], [1.0, 1.0], [1.0, 0.0], [0.0, 0.0]], dtype="<f4").tobytes()
+            idx = np.array([0, 1, 2, 0, 2, 3], dtype="<u2").tobytes()
+            idx_pad = idx + b"\x00" * ((4 - len(idx) % 4) % 4)
+            png_off = len(pos) + len(nrm) + len(uvs) + len(idx_pad)
+            bin_blob = pos + nrm + uvs + idx_pad + png_bytes
+            bin_blob += b"\x00" * ((4 - len(bin_blob) % 4) % 4)
+
+            gltf = {
+                "asset": {"version": "2.0"},
+                "extensionsUsed": ["KHR_materials_sheen", "KHR_texture_transform"],
+                "extensionsRequired": ["KHR_materials_sheen", "KHR_texture_transform"],
+                "scene": 0,
+                "scenes": [{"nodes": [0]}],
+                "nodes": [{"mesh": 0}],
+                "materials": [{
+                    "pbrMetallicRoughness": {
+                        "baseColorFactor": [0.03, 0.03, 0.03, 1.0],
+                        "metallicFactor": 0.0,
+                        "roughnessFactor": 0.9,
+                    },
+                    "extensions": {
+                        "KHR_materials_sheen": {
+                            "sheenColorFactor": [0.95, 0.95, 1.0],
+                            "sheenRoughnessFactor": 0.85,
+                            "sheenColorTexture": {
+                                "index": 0,
+                                "extensions": {"KHR_texture_transform": {"scale": [1.0, 1.0], "offset": [0.0, 0.0]}},
+                            },
+                            "sheenRoughnessTexture": {"index": 0},
+                        }
+                    },
+                }],
+                "textures": [{"source": 0}],
+                "images": [{"bufferView": 4, "mimeType": "image/png"}],
+                "meshes": [{"primitives": [{"attributes": {"POSITION": 0, "NORMAL": 1, "TEXCOORD_0": 2}, "indices": 3, "material": 0}]}],
+                "bufferViews": [
+                    {"buffer": 0, "byteOffset": 0, "byteLength": len(pos)},
+                    {"buffer": 0, "byteOffset": len(pos), "byteLength": len(nrm)},
+                    {"buffer": 0, "byteOffset": len(pos) + len(nrm), "byteLength": len(uvs)},
+                    {"buffer": 0, "byteOffset": len(pos) + len(nrm) + len(uvs), "byteLength": len(idx)},
+                    {"buffer": 0, "byteOffset": png_off, "byteLength": len(png_bytes)},
+                ],
+                "accessors": [
+                    {"bufferView": 0, "componentType": 5126, "count": 4, "type": "VEC3", "min": [-1.0, -1.0, 0.0], "max": [1.0, 1.0, 0.0]},
+                    {"bufferView": 1, "componentType": 5126, "count": 4, "type": "VEC3"},
+                    {"bufferView": 2, "componentType": 5126, "count": 4, "type": "VEC2"},
+                    {"bufferView": 3, "componentType": 5123, "count": 6, "type": "SCALAR"},
+                ],
+                "buffers": [{"byteLength": len(bin_blob)}],
+            }
+            jb = json.dumps(gltf).encode("utf-8")
+            jb += b" " * ((4 - len(jb) % 4) % 4)
+            glb_path = Path(tmp) / "velvet_sheen.glb"
+            glb_path.write_bytes(
+                struct.pack("<4sII", b"glTF", 2, 12 + 8 + len(jb) + 8 + len(bin_blob))
+                + struct.pack("<II", len(jb), 0x4E4F534A) + jb
+                + struct.pack("<II", len(bin_blob), 0x004E4942) + bin_blob
+            )
+
+            parts = load_glb(glb_path, y_up_to_z_up=False)
+            quad_mesh, velvet_mat = parts[0]
+            self.assertIn("KHR_materials_sheen", ashen_core.SUPPORTED_GLTF_EXTENSIONS)
+            self.assertAlmostEqual(velvet_mat.sheen_color[0], 0.95, places=5)
+            self.assertAlmostEqual(velvet_mat.sheen_roughness, 0.85, places=5)
+            self.assertIsNotNone(velvet_mat.sheen_color_texture)
+            self.assertIsNotNone(velvet_mat.sheen_roughness_texture)
+
+            with Renderer(128, 128, shadow_size=256, samples=2) as renderer:
+                # Grazing retro-reflection angle (same-side V & L so sin(theta_H) -> 0.96) to accentuate Charlie microfiber sheen
+                cam = Camera.look_at((0.0, -2.0, 0.65), (0.0, 0.0, 0.0), fov=42.0)
+                sun = Sun(direction=(0.0, -0.92, 0.39), power=4.5, color=(1.0, 1.0, 1.0))
+                sc_sheen = Scene(sun=sun, ambient=0.04, fog=0.0, pbr=True, fill_power=0.0)
+                sc_sheen.add(quad_mesh, velvet_mat)
+                sc_plain = Scene(sun=sun, ambient=0.04, fog=0.0, pbr=True, fill_power=0.0)
+                sc_plain.add(quad_mesh, Material("#080808", roughness=0.9, metallic=0.0, specular=0.0))
+
+                img_sheen = renderer.render(sc_sheen, cam)
+                img_plain = renderer.render(sc_plain, cam)
+                left_px = img_sheen[64, 42]
+                right_px = img_sheen[64, 86]
+                plain_px = img_plain[64, 42]
+                # Left half is cyan-dominated (G/B >> R); right half is magenta-dominated (R/B >> G); both brighter than plain dark cloth
+                self.assertGreater(int(left_px[1]), int(left_px[0]) + 40)
+                self.assertGreater(int(right_px[0]), int(right_px[1]) + 40)
+                self.assertGreater(int(left_px[2]), int(plain_px[2]) + 35)
+
+    def test_khr_materials_specular_factor_tint_and_distinct_textures(self):
+        from PIL import Image
+        import io as _io
+
+        with tempfile.TemporaryDirectory() as tmp:
+            # Distinct dimensions to exercise packed RGBA resampling:
+            # specularColorTexture (8x8 RGB): warm gold [255, 110, 15]
+            col_arr = np.full((8, 8, 3), [255, 110, 15], dtype=np.uint8)
+            col_buf = _io.BytesIO()
+            Image.fromarray(col_arr, mode="RGB").save(col_buf, format="PNG")
+            col_png = col_buf.getvalue()
+
+            # specularTexture (16x16 RGBA): left half alpha=255 (reflective), right half alpha=0 (anti-reflective coated!)
+            fac_arr = np.full((16, 16, 4), 255, dtype=np.uint8)
+            fac_arr[:, 8:, 3] = 0
+            fac_buf = _io.BytesIO()
+            Image.fromarray(fac_arr, mode="RGBA").save(fac_buf, format="PNG")
+            fac_png = fac_buf.getvalue()
+
+            pos = np.array([[-1.0, -1.0, 0.0], [1.0, -1.0, 0.0], [1.0, 1.0, 0.0], [-1.0, 1.0, 0.0]], dtype="<f4").tobytes()
+            nrm = np.array([[0.0, 0.0, 1.0]] * 4, dtype="<f4").tobytes()
+            uvs = np.array([[0.0, 1.0], [1.0, 1.0], [1.0, 0.0], [0.0, 0.0]], dtype="<f4").tobytes()
+            idx = np.array([0, 1, 2, 0, 2, 3], dtype="<u2").tobytes()
+            idx_pad = idx + b"\x00" * ((4 - len(idx) % 4) % 4)
+            col_off = len(pos) + len(nrm) + len(uvs) + len(idx_pad)
+            col_pad = col_png + b"\x00" * ((4 - len(col_png) % 4) % 4)
+            fac_off = col_off + len(col_pad)
+            bin_blob = pos + nrm + uvs + idx_pad + col_pad + fac_png
+            bin_blob += b"\x00" * ((4 - len(bin_blob) % 4) % 4)
+
+            gltf = {
+                "asset": {"version": "2.0"},
+                "extensionsUsed": ["KHR_materials_specular"],
+                "extensionsRequired": ["KHR_materials_specular"],
+                "scene": 0,
+                "scenes": [{"nodes": [0]}],
+                "nodes": [{"mesh": 0}],
+                "materials": [{
+                    "pbrMetallicRoughness": {
+                        "baseColorFactor": [0.0, 0.0, 0.0, 1.0],
+                        "metallicFactor": 0.0,
+                        "roughnessFactor": 0.05,
+                    },
+                    "extensions": {
+                        "KHR_materials_specular": {
+                            "specularFactor": 1.0,
+                            "specularColorFactor": [1.8, 1.2, 0.5],
+                            "specularColorTexture": {"index": 0},
+                            "specularTexture": {"index": 1},
+                        }
+                    },
+                }],
+                "textures": [{"source": 0}, {"source": 1}],
+                "images": [
+                    {"bufferView": 4, "mimeType": "image/png"},
+                    {"bufferView": 5, "mimeType": "image/png"},
+                ],
+                "meshes": [{"primitives": [{"attributes": {"POSITION": 0, "NORMAL": 1, "TEXCOORD_0": 2}, "indices": 3, "material": 0}]}],
+                "bufferViews": [
+                    {"buffer": 0, "byteOffset": 0, "byteLength": len(pos)},
+                    {"buffer": 0, "byteOffset": len(pos), "byteLength": len(nrm)},
+                    {"buffer": 0, "byteOffset": len(pos) + len(nrm), "byteLength": len(uvs)},
+                    {"buffer": 0, "byteOffset": len(pos) + len(nrm) + len(uvs), "byteLength": len(idx)},
+                    {"buffer": 0, "byteOffset": col_off, "byteLength": len(col_png)},
+                    {"buffer": 0, "byteOffset": fac_off, "byteLength": len(fac_png)},
+                ],
+                "accessors": [
+                    {"bufferView": 0, "componentType": 5126, "count": 4, "type": "VEC3", "min": [-1.0, -1.0, 0.0], "max": [1.0, 1.0, 0.0]},
+                    {"bufferView": 1, "componentType": 5126, "count": 4, "type": "VEC3"},
+                    {"bufferView": 2, "componentType": 5126, "count": 4, "type": "VEC2"},
+                    {"bufferView": 3, "componentType": 5123, "count": 6, "type": "SCALAR"},
+                ],
+                "buffers": [{"byteLength": len(bin_blob)}],
+            }
+            jb = json.dumps(gltf).encode("utf-8")
+            jb += b" " * ((4 - len(jb) % 4) % 4)
+            glb_path = Path(tmp) / "coated_specular.glb"
+            glb_path.write_bytes(
+                struct.pack("<4sII", b"glTF", 2, 12 + 8 + len(jb) + 8 + len(bin_blob))
+                + struct.pack("<II", len(jb), 0x4E4F534A) + jb
+                + struct.pack("<II", len(bin_blob), 0x004E4942) + bin_blob
+            )
+
+            parts = load_glb(glb_path, y_up_to_z_up=False)
+            pane_mesh, spec_mat = parts[0]
+            self.assertIn("KHR_materials_specular", ashen_core.SUPPORTED_GLTF_EXTENSIONS)
+            self.assertAlmostEqual(spec_mat.specular, 1.0, places=5)
+            self.assertAlmostEqual(spec_mat.specular_color[0], 1.8, places=5)
+            self.assertIsNotNone(spec_mat.specular_color_texture)
+            self.assertIsNotNone(spec_mat.specular_texture)
+
+            with Renderer(128, 128, shadow_size=256, samples=2) as renderer:
+                hdr_z = np.full((32, 64, 3), 24.0, dtype=np.float32)
+                emap = EnvironmentMap.from_array(hdr_z)
+                cam = Camera.look_at((0.0, -0.01, 3.0), (0.0, 0.0, 0.0), fov=45.0)
+                sc = Scene(sun=Sun(power=0.0), ambient=0.0, fog=0.0, pbr=True, fill_power=0.0, env_map=emap, env_background=False)
+                sc.add(pane_mesh, spec_mat)
+                img = renderer.render(sc, cam)
+                left_spec = img[64, 42]   # specularTexture alpha=255 -> strong warm gold specular reflection
+                right_ar = img[64, 86]    # specularTexture alpha=0   -> anti-reflective zero specular
+                self.assertGreater(int(left_spec[0]), int(left_spec[2]) + 85)
+                self.assertGreater(int(left_spec[0]), int(right_ar[0]) + 100)
+                self.assertLess(int(right_ar.max()), 30)
 
 
 if __name__ == "__main__":
