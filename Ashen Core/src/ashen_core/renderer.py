@@ -1,4 +1,4 @@
-# Modified in 2026 by halthinks (ashen-engineX 0.2.1) from Ashen Core 0.1.0rc6:
+# Modified in 2026 by halthinks (ashen-engineX 0.2.2) from Ashen Core 0.1.0rc6:
 # added headless Linux EGL/X11/OSMesa context selection, device_index, PBR/texture/UVTransform/EnvironmentMap bindings, and matrix/lifecycle hardening.
 """Offscreen OpenGL pipeline. All targets belong to one Renderer."""
 from contextlib import ExitStack
@@ -14,8 +14,8 @@ import numpy as np
 from .scene import Camera, EnvironmentMap, Scene, TextureMap, unit, vector, view_matrix
 
 _VALID_BACKENDS = frozenset({"auto", "default", "egl", "x11", "osmesa", "wgl", "cgl", "headless"})
-_VERTEX_FORMAT = "3f 3f 2f 3f 3f 1f 1f 3f"
-_VERTEX_ATTRS = ("point", "normal", "uv", "pigment", "finish", "mirror", "coat", "glow")
+_VERTEX_FORMAT = "3f 3f 2f 2f 3f 3f 1f 2f 3f"
+_VERTEX_ATTRS = ("point", "normal", "uv", "uv1", "pigment", "finish", "mirror", "coat", "glow")
 _IDENTITY_UV_PACKED = (1.0, 0.0, 0.0, 1.0, 0.0, 0.0)
 
 
@@ -119,6 +119,7 @@ def _geometry_batches(scene):
             raise ValueError("transformed mesh normals must be finite and nonzero")
         normals = normals / norms
         uvs = item.mesh.uvs if item.mesh.uvs is not None else np.zeros((len(pos), 2), dtype='f4')
+        uvs1 = item.mesh.uvs1 if item.mesh.uvs1 is not None else np.zeros((len(pos), 2), dtype='f4')
         mat = item.material
         attrs = np.r_[
             mat.linear_rgb(),
@@ -127,38 +128,43 @@ def _geometry_batches(scene):
             mat.grain,
             mat.reflection,
             mat.clearcoat,
+            mat.clearcoat_roughness,
             mat.emissive_linear_rgb(),
         ]
-        chunk = np.column_stack((pos, normals, uvs, np.broadcast_to(attrs, (len(pos), 11)))).astype('f4')
+        chunk = np.column_stack((pos, normals, uvs, uvs1, np.broadcast_to(attrs, (len(pos), 12)))).astype('f4')
         mode_id = _ALPHA_MODE_IDS[mat.alpha_mode]
         eff_alpha = 1.0 if mode_id == 0 else float(mat.alpha)
         eff_cutoff = float(mat.alpha_cutoff) if mode_id == 1 else 0.0
-        eff_uvs = mat.effective_uv_transforms()
-        packed_uvs = tuple(
-            u.packed() if t is not None else _IDENTITY_UV_PACKED
-            for u, t in zip(
-                eff_uvs,
-                (
-                    mat.base_texture,
-                    mat.metallic_roughness_texture,
-                    mat.normal_texture,
-                    mat.emissive_texture,
-                    mat.occlusion_texture,
-                ),
-            )
-        )
-        tex_key = (
+        slot_texs = (
             mat.base_texture,
             mat.metallic_roughness_texture,
             mat.normal_texture,
             mat.emissive_texture,
             mat.occlusion_texture,
+            mat.clearcoat_texture,
+            mat.clearcoat_roughness_texture,
+            mat.clearcoat_normal_texture,
+        )
+        eff_uvs = mat.effective_uv_transforms()
+        eff_sets = mat.effective_uv_sets()
+        packed_uvs = tuple(
+            u.packed() if t is not None else _IDENTITY_UV_PACKED
+            for u, t in zip(eff_uvs, slot_texs)
+        )
+        active_uv_sets = tuple(
+            int(s) if t is not None else 0
+            for s, t in zip(eff_sets, slot_texs)
+        )
+        tex_key = (
+            slot_texs,
             float(mat.normal_scale) if mat.normal_texture is not None else 1.0,
+            float(mat.clearcoat_normal_scale) if mat.clearcoat_normal_texture is not None else 1.0,
             float(mat.occlusion_strength) if mat.occlusion_texture is not None else 1.0,
             mode_id,
             eff_alpha,
             eff_cutoff,
             packed_uvs,
+            active_uv_sets,
         )
         if mode_id == 2:
             centroid = pos.mean(axis=0).astype('f8')
@@ -174,7 +180,7 @@ def _geometry_batches(scene):
 
         if item.casts_shadow:
             pos_f4 = pos.astype('f4')
-            uv_f4 = uvs.astype('f4')
+            uv_f4 = (uvs1 if mat.base_uv_set == 1 else uvs).astype('f4')
             base_packed = packed_uvs[0]
             if mode_id == 0:
                 solid_casters.append(np.column_stack((pos_f4, uv_f4)))
@@ -400,24 +406,25 @@ class Renderer:
             program = self.surface
 
             def _bind_state(tex_key):
-                base_tm, mr_tm, norm_tm, em_tm, occ_tm, norm_scale, occ_strength, mode_id, eff_alpha, eff_cutoff, packed_uvs = tex_key
-                gl_texs = (
-                    get_gl_texture(base_tm),
-                    get_gl_texture(mr_tm),
-                    get_gl_texture(norm_tm),
-                    get_gl_texture(em_tm),
-                    get_gl_texture(occ_tm),
-                )
+                slot_texs, norm_scale, cc_norm_scale, occ_strength, mode_id, eff_alpha, eff_cutoff, packed_uvs, active_uv_sets = tex_key
+                base_tm, mr_tm, norm_tm, em_tm, occ_tm, cc_tm, cc_rough_tm, cc_norm_tm = slot_texs
+                gl_texs = tuple(get_gl_texture(tm) for tm in slot_texs)
                 flags = (
                     int(base_tm is not None),
                     int(mr_tm is not None),
                     int(norm_tm is not None),
                     int(em_tm is not None),
                 )
+                coat_flags = (
+                    int(cc_tm is not None),
+                    int(cc_rough_tm is not None),
+                    int(cc_norm_tm is not None),
+                )
                 has_occ = int(occ_tm is not None)
                 uv_mats = [p[:4] for p in packed_uvs]
                 uv_offs = [p[4:] for p in packed_uvs]
-                return gl_texs, flags, has_occ, norm_scale, occ_strength, mode_id, eff_alpha, eff_cutoff, uv_mats, uv_offs
+                uv_sets = list(active_uv_sets)
+                return gl_texs, flags, coat_flags, has_occ, norm_scale, cc_norm_scale, occ_strength, mode_id, eff_alpha, eff_cutoff, uv_mats, uv_offs, uv_sets
 
             opaque_calls = []
             for vertices, tex_key in opaque_batches:
@@ -444,7 +451,9 @@ class Renderer:
                                 ("fill_power", float(scene.fill_power)),
                                 ("base_color_map", 3), ("metallic_roughness_map", 4),
                                 ("normal_map", 5), ("emissive_map", 6), ("occlusion_map", 7),
-                                ("env_map", 8), ("has_env_map", has_env), ("env_background_on", use_env_sky),
+                                ("env_map", 8), ("clearcoat_map", 9), ("clearcoat_roughness_map", 10),
+                                ("clearcoat_normal_map", 11),
+                                ("has_env_map", has_env), ("env_background_on", use_env_sky),
                                 ("env_intensity", env_intensity), ("env_rot_rad", env_rot_rad), ("env_max_mip", env_max_mip)):
                 if name in program:
                     program[name].value = value
@@ -457,19 +466,29 @@ class Renderer:
             self.white_texture.use(6)
             self.white_texture.use(7)
             env_gl_tex.use(8)
+            self.white_texture.use(9)
+            self.white_texture.use(10)
+            self.white_texture.use(11)
 
-            def _apply_call_uniforms(gl_texs, flags, has_occ, norm_scale, occ_strength, mode_id, eff_alpha, eff_cutoff, uv_mats, uv_offs):
+            def _apply_call_uniforms(gl_texs, flags, coat_flags, has_occ, norm_scale, cc_norm_scale, occ_strength, mode_id, eff_alpha, eff_cutoff, uv_mats, uv_offs, uv_sets):
                 gl_texs[0].use(3)
                 gl_texs[1].use(4)
                 gl_texs[2].use(5)
                 gl_texs[3].use(6)
                 gl_texs[4].use(7)
+                gl_texs[5].use(9)
+                gl_texs[6].use(10)
+                gl_texs[7].use(11)
                 if "tex_flags" in program:
                     program["tex_flags"].value = flags
+                if "coat_tex_flags" in program:
+                    program["coat_tex_flags"].value = coat_flags
                 if "has_occlusion_map" in program:
                     program["has_occlusion_map"].value = has_occ
                 if "normal_scale" in program:
                     program["normal_scale"].value = norm_scale
+                if "clearcoat_normal_scale" in program:
+                    program["clearcoat_normal_scale"].value = cc_norm_scale
                 if "occlusion_strength" in program:
                     program["occlusion_strength"].value = occ_strength
                 if "alpha_mode" in program:
@@ -482,6 +501,8 @@ class Renderer:
                     program["uv_mat"].value = uv_mats
                 if "uv_off" in program:
                     program["uv_off"].value = uv_offs
+                if "uv_set" in program:
+                    program["uv_set"].value = uv_sets
 
             def draw_view(target, matrix, eye, mirrored):
                 if not np.isfinite(matrix).all():

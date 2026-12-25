@@ -1,5 +1,5 @@
-# Modified in 2026 by halthinks (ashen-engineX 0.2.1) from Ashen Core 0.1.0rc6:
-# added TextureMap, EnvironmentMap, UVTransform, Mesh.uvs, PBR/alpha/UV Material fields, Camera roll, and Scene HDR IBL controls.
+# Modified in 2026 by halthinks (ashen-engineX 0.2.2) from Ashen Core 0.1.0rc6:
+# added TextureMap, EnvironmentMap, UVTransform, Mesh.uvs/uvs1, PBR/clearcoat/alpha/UV Material fields, Camera roll, and Scene HDR IBL controls.
 """Scene data and coordinate conventions for Ashen Core."""
 from dataclasses import dataclass, field
 import math
@@ -197,12 +197,19 @@ def _coerce_texture(value, field_name: str) -> TextureMap | None:
     raise TypeError(f"{field_name} must be a TextureMap, uint8 ndarray, or None")
 
 
+def _validate_uv_set(value, label: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, (int, np.integer)) or int(value) not in (0, 1):
+        raise ValueError(f"{label} must be 0 (TEXCOORD_0) or 1 (TEXCOORD_1)")
+    return int(value)
+
+
 @dataclass(eq=False)
 class Mesh:
-    """Local triangle vertices, normals, and optional UV coordinates, expanded in draw order."""
+    """Local triangle vertices, normals, and optional TEXCOORD_0 / TEXCOORD_1 UV sets, expanded in draw order."""
     positions: np.ndarray
     normals: np.ndarray
     uvs: np.ndarray | None = None
+    uvs1: np.ndarray | None = None
 
     def __post_init__(self):
         p, n = (np.array(data, dtype='f4', copy=True) for data in (self.positions, self.normals))
@@ -218,6 +225,11 @@ class Mesh:
             if uv.ndim != 2 or uv.shape != (len(p), 2) or not np.isfinite(uv).all():
                 raise ValueError("Mesh uvs must be finite N×2 coordinates matching positions")
             self.uvs = uv
+        if self.uvs1 is not None:
+            uv1 = np.array(self.uvs1, dtype='f4', copy=True)
+            if uv1.ndim != 2 or uv1.shape != (len(p), 2) or not np.isfinite(uv1).all():
+                raise ValueError("Mesh uvs1 must be finite N×2 coordinates matching positions")
+            self.uvs1 = uv1
         self.positions, self.normals = p, n
 
 
@@ -247,6 +259,22 @@ class Material:
     normal_uv_transform: UVTransform | None = None
     emissive_uv_transform: UVTransform | None = None
     occlusion_uv_transform: UVTransform | None = None
+    clearcoat_roughness: float = 0.08
+    clearcoat_texture: TextureMap | None = None
+    clearcoat_roughness_texture: TextureMap | None = None
+    clearcoat_normal_texture: TextureMap | None = None
+    clearcoat_normal_scale: float = 1.0
+    clearcoat_uv_transform: UVTransform | None = None
+    clearcoat_roughness_uv_transform: UVTransform | None = None
+    clearcoat_normal_uv_transform: UVTransform | None = None
+    base_uv_set: int = 0
+    metallic_roughness_uv_set: int = 0
+    normal_uv_set: int = 0
+    emissive_uv_set: int = 0
+    occlusion_uv_set: int = 0
+    clearcoat_uv_set: int = 0
+    clearcoat_roughness_uv_set: int = 0
+    clearcoat_normal_uv_set: int = 0
 
     def __post_init__(self):
         _validate_hex_rgb(self.color, "color")
@@ -257,6 +285,7 @@ class Material:
             (self.grain, "grain"),
             (self.reflection, "reflection"),
             (self.clearcoat, "clearcoat"),
+            (self.clearcoat_roughness, "clearcoat_roughness"),
             (self.occlusion_strength, "occlusion_strength"),
             (self.alpha, "alpha"),
             (self.alpha_cutoff, "alpha_cutoff"),
@@ -265,12 +294,25 @@ class Material:
                 raise ValueError(f"{label} must lie between 0 and 1")
         if isinstance(self.emissive_strength, bool) or not isinstance(self.emissive_strength, (int, float)) or not math.isfinite(self.emissive_strength) or self.emissive_strength < 0:
             raise ValueError("emissive_strength must be finite and nonnegative")
-        if isinstance(self.normal_scale, bool) or not isinstance(self.normal_scale, (int, float)) or not math.isfinite(self.normal_scale) or self.normal_scale < 0:
-            raise ValueError("normal_scale must be finite and nonnegative")
+        for scale_val, scale_label in (
+            (self.normal_scale, "normal_scale"),
+            (self.clearcoat_normal_scale, "clearcoat_normal_scale"),
+        ):
+            if isinstance(scale_val, bool) or not isinstance(scale_val, (int, float)) or not math.isfinite(scale_val) or scale_val < 0:
+                raise ValueError(f"{scale_label} must be finite and nonnegative")
         if not isinstance(self.alpha_mode, str) or self.alpha_mode.strip().upper() not in _VALID_ALPHA_MODES:
             raise ValueError(f"alpha_mode must be one of {sorted(_VALID_ALPHA_MODES)}")
         object.__setattr__(self, "alpha_mode", self.alpha_mode.strip().upper())
-        for attr in ("base_texture", "metallic_roughness_texture", "normal_texture", "emissive_texture", "occlusion_texture"):
+        for attr in (
+            "base_texture",
+            "metallic_roughness_texture",
+            "normal_texture",
+            "emissive_texture",
+            "occlusion_texture",
+            "clearcoat_texture",
+            "clearcoat_roughness_texture",
+            "clearcoat_normal_texture",
+        ):
             object.__setattr__(self, attr, _coerce_texture(getattr(self, attr), attr))
         if not isinstance(self.uv_transform, UVTransform):
             raise TypeError("uv_transform must be a UVTransform")
@@ -280,12 +322,26 @@ class Material:
             "normal_uv_transform",
             "emissive_uv_transform",
             "occlusion_uv_transform",
+            "clearcoat_uv_transform",
+            "clearcoat_roughness_uv_transform",
+            "clearcoat_normal_uv_transform",
         ):
             uv_val = getattr(self, uv_attr)
             if uv_val is not None and not isinstance(uv_val, UVTransform):
                 raise TypeError(f"{uv_attr} must be a UVTransform or None")
+        for set_attr in (
+            "base_uv_set",
+            "metallic_roughness_uv_set",
+            "normal_uv_set",
+            "emissive_uv_set",
+            "occlusion_uv_set",
+            "clearcoat_uv_set",
+            "clearcoat_roughness_uv_set",
+            "clearcoat_normal_uv_set",
+        ):
+            object.__setattr__(self, set_attr, _validate_uv_set(getattr(self, set_attr), set_attr))
 
-    def effective_uv_transforms(self) -> tuple[UVTransform, UVTransform, UVTransform, UVTransform, UVTransform]:
+    def effective_uv_transforms(self) -> tuple[UVTransform, UVTransform, UVTransform, UVTransform, UVTransform, UVTransform, UVTransform, UVTransform]:
         default_uv = self.uv_transform
         return (
             self.base_uv_transform if self.base_uv_transform is not None else default_uv,
@@ -293,6 +349,21 @@ class Material:
             self.normal_uv_transform if self.normal_uv_transform is not None else default_uv,
             self.emissive_uv_transform if self.emissive_uv_transform is not None else default_uv,
             self.occlusion_uv_transform if self.occlusion_uv_transform is not None else default_uv,
+            self.clearcoat_uv_transform if self.clearcoat_uv_transform is not None else default_uv,
+            self.clearcoat_roughness_uv_transform if self.clearcoat_roughness_uv_transform is not None else default_uv,
+            self.clearcoat_normal_uv_transform if self.clearcoat_normal_uv_transform is not None else default_uv,
+        )
+
+    def effective_uv_sets(self) -> tuple[int, int, int, int, int, int, int, int]:
+        return (
+            self.base_uv_set,
+            self.metallic_roughness_uv_set,
+            self.normal_uv_set,
+            self.emissive_uv_set,
+            self.occlusion_uv_set,
+            self.clearcoat_uv_set,
+            self.clearcoat_roughness_uv_set,
+            self.clearcoat_normal_uv_set,
         )
 
     def linear_rgb(self):
