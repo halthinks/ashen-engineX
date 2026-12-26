@@ -98,7 +98,7 @@ Cross-platform headless Linux OpenGL 3.3 Core (`EGL` / `X11` / `OSMesa`) and Win
 
 - `Ashen Core/SOURCE.sha256`: `adab04da30796a2e24e71f9bb23701ec9004329b5deb28276251180084fcacfb` (`97` verified source files)
 - `Ashen-Core-X-0.2.5.zip`: `e79aa00f02610ab13941b2adedab236c3da16c7778ce789da19b475d5e8b3430`
-- `ashen_core-0.2.5-py3-none-any.whl`: `37fee13eaa553f86f33679f5e5067f8d9888a731e86386ae8232d93bf8e300d7`
+- `ashen_core-0.2.5-py3-none-any.whl`: `37fee13eaa553f86f33679f5e5067f8d9888a731e86386ae8239c93bf8e300d7`
 - `ashen_core-0.2.5.tar.gz`: `eebb30e77127b17b3aa52fc4f7bd6a51e5e81bed56da6b0d66799883a7458888`
 
 ## v0.2.4 (2026-12-25)
