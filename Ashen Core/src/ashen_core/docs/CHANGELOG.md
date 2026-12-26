@@ -1,5 +1,20 @@
 # Changelog
 
+## v0.2.8 (2026-12-25)
+
+Universal cross-platform Apple Silicon / Intel macOS (`darwin` `CGL` OpenGL 4.1 Core, CPython `3.10`–`3.15+`), headless Linux (`EGL` / `X11` / `OSMesa`), and Windows (`WGL`) release of **Ashen Engine X** (`ashen-core 0.2.8`), adding Khronos glTF 2.0 `KHR_materials_diffuse_transmission` translucent subsurface scattering across all **14 glTF 2.0 extensions** while preserving the strict **16-sampler (`0..15`, `GL_MAX_TEXTURE_IMAGE_UNITS == 16`)** OpenGL Core hardware ceiling, plus the 4K ProRes 422 Subsurface Jade, Botanical Shoji & Beeswax showcase (`examples/diffuse_transmission_4k_prores.py`) and upgraded raw-raster + NVENC/ProRes GPU benchmark suite (`examples/benchmark_gpu_nvenc.py`).
+
+### Highlights
+- **glTF 2.0 `KHR_materials_diffuse_transmission` Subsurface Scattering (`Material.diffuse_transmission*`, `load_glb()`, `surface.frag`)**:
+  - Parses and fail-closed validates `diffuseTransmissionFactor` (`[0, 1]`), linear `diffuseTransmissionColorFactor` (`[0, 1]^3` or `#rrggbb`), `.a`-channel linear `diffuseTransmissionTexture`, and `.rgb`-channel sRGB `diffuseTransmissionColorTexture` (with independent `TEXCOORD_0`/`TEXCOORD_1` and `KHR_texture_transform`), registering `"KHR_materials_diffuse_transmission"` in `SUPPORTED_GLTF_EXTENSIONS` (`14` total extensions).
+  - Enforces front-side Lambertian energy conservation `(1 - diffuseTransmission)` on non-metallic dielectrics while evaluating opposite-hemisphere (`-N`) diffuse BTDF backlighting across sun (with thickness-offset entry-surface shadow visibility), fill, `KHR_lights_punctual` directional/point/spot lights, and `-N` HDR equirectangular / studio IBL irradiance—coupled with `KHR_materials_volume` Beer-Lambert slab absorption (`thickness > 0`) vs. thin-walled translucency (`thickness == 0`), sheen exit scaling, clearcoat attenuation, and `KHR_materials_unlit` exclusion.
+- **Zero-Loss 16-Sampler (`0..15`) Channel Packing (`get_packed_channels_texture`)**:
+  - Packs `diffuseTransmissionColorTexture.rgb` across the free `.b` channels of units `9` (`clearcoat_map.b`), `10` (`iridescence_map.b`), and `12` (`transmission_map.b`) and `diffuseTransmissionTexture.a` into `12` (`transmission_map.a`), keeping fragment samplers strictly at **`16/16` (`0..15`)** with `19` independent UV transform slots (`uv_mat[19]`).
+- **Upgraded Cross-GPU Raw PBR Raster + 4K/8K NVENC & ProRes Benchmark Suite (`examples/benchmark_gpu_nvenc.py`)**:
+  - Isolates pure GPU PBR rasterization (`raw_rgb8` FPS, `ms/frame`, `MP/s`), probes live hardware `h264_nvenc`/`hevc_nvenc`/`av1_nvenc` device usability, benchmarks the full 14-extension `v0.2.8` PBR workload (`--scene full14`), and emits JSON + Markdown scorecards.
+- **Verification**:
+  - **82/82 passing tests** (`73` unit/PBR/loader/red-team tests, `3` ordered-pass tests, `6` manifest integrity tests) and all 7/7 `scripts/verify_release.sh` stages passing.
+
 ## v0.2.7 (2026-12-25)
 
 Universal cross-platform Apple Silicon / Intel macOS (`darwin` `CGL` OpenGL 4.1 Core, CPython `3.10`–`3.15+`), headless Linux (`EGL` / `X11` / `OSMesa`), and Windows (`WGL`) release of **Ashen Engine X** (`ashen-core 0.2.7`), adding ratified Khronos glTF 2.0 `KHR_materials_anisotropy` (asymmetric brushed-metal GGX NDF, height-correlated Smith visibility, and bent-normal IBL), `KHR_materials_dispersion` (Abbe-number Fraunhofer RGB chromatic prism glass refraction with per-wavelength Beer-Lambert absorption), Khronos ORM sampler packing preserving the strict 16-sampler OpenGL Core hardware ceiling (`0..15`), and the 4K ProRes 422 Brushed Anisotropy & Chromatic Dispersion showcase (`examples/anisotropy_dispersion_4k_prores.py`).
