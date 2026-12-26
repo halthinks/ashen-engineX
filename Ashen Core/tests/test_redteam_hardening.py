@@ -904,6 +904,78 @@ class RendererAndPipelineHardeningTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     load_glb(p_bad)
 
+    def test_v029_hdr_bloom_and_emissive_factor_redteam_guards(self):
+        """Verify fail-closed validation on Scene HDR bloom parameters, Material.emissive_color, and GLB emissiveFactor."""
+        for bad_kw in (
+            {"bloom_strength": -0.01},
+            {"bloom_strength": True},
+            {"bloom_strength": float("nan")},
+            {"bloom_strength": float("inf")},
+            {"bloom_threshold": -0.1},
+            {"bloom_threshold": False},
+            {"bloom_knee": -0.5},
+            {"bloom_knee": float("inf")},
+            {"bloom_radius": -0.01},
+            {"bloom_radius": 1.55},
+            {"bloom_radius": True},
+        ):
+            with self.assertRaises(ValueError):
+                Scene(**bad_kw)
+
+        for bad_em_col in (
+            (1.0, 0.5),
+            (1.0, 1.2, 0.5),
+            (-0.1, 0.5, 0.5),
+            (True, 0.5, 0.5),
+            (float("nan"), 0.5, 0.5),
+            "#nothex",
+        ):
+            with self.assertRaises(ValueError):
+                Material("#ffffff", emissive_color=bad_em_col)
+
+        # Mutating non-frozen Scene attributes after construction must also fail closed inside Renderer.render()
+        with Renderer(64, 48, shadow_size=128, samples=1) as r:
+            cam = Camera.look_at((0.0, -3.0, 1.0), (0.0, 0.0, 0.0))
+            sc_mut = Scene(pbr=True)
+            sc_mut.bloom_strength = -1.0
+            with self.assertRaises(ValueError):
+                r.render(sc_mut, cam)
+            sc_mut.bloom_strength = 0.2
+            sc_mut.bloom_radius = 2.5
+            with self.assertRaises(ValueError):
+                r.render(sc_mut, cam)
+
+        pos = np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], dtype="<f4").tobytes()
+        bin_blob = pos + b"\x00" * ((4 - len(pos) % 4) % 4)
+        with tempfile.TemporaryDirectory() as tmp:
+            for idx_bad, bad_ef in enumerate((
+                [-0.01, 0.5, 0.5],
+                [0.5, 1.05, 0.5],
+                [0.5, 0.5],
+                [0.5, 0.5, 0.5, 1.0],
+                [True, 0.5, 0.5],
+                [float("nan"), 0.5, 0.5],
+            )):
+                g = {
+                    "asset": {"version": "2.0"},
+                    "scene": 0, "scenes": [{"nodes": [0]}], "nodes": [{"mesh": 0}],
+                    "materials": [{"emissiveFactor": bad_ef}],
+                    "meshes": [{"primitives": [{"attributes": {"POSITION": 0}, "material": 0}]}],
+                    "bufferViews": [{"buffer": 0, "byteOffset": 0, "byteLength": len(pos)}],
+                    "accessors": [{"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3"}],
+                    "buffers": [{"byteLength": len(bin_blob)}],
+                }
+                jb = json.dumps(g).encode("utf-8")
+                jb += b" " * ((4 - len(jb) % 4) % 4)
+                p_bad = Path(tmp) / f"bad_ef_{idx_bad}.glb"
+                p_bad.write_bytes(
+                    struct.pack("<4sII", b"glTF", 2, 12 + 8 + len(jb) + 8 + len(bin_blob))
+                    + struct.pack("<II", len(jb), 0x4E4F534A) + jb
+                    + struct.pack("<II", len(bin_blob), 0x004E4942) + bin_blob
+                )
+                with self.assertRaises(ValueError):
+                    load_glb(p_bad)
+
 
 if __name__ == "__main__":
     unittest.main()

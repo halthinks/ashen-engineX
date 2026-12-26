@@ -1,5 +1,5 @@
 #version 330
-// Modified in 2026 by halthinks (ashen-engineX 0.2.8) from Ashen Core 0.1.0rc6: added KHR_materials_diffuse_transmission subsurface scattering in 16 samplers, added KHR_materials_anisotropy brushed metal GGX & KHR_materials_dispersion Abbe chromatic refraction, added KHR_materials_volume Beer-Lambert volumetric refraction, KHR_materials_iridescence Belcour & Barla thin-film Airy interference, KHR_materials_unlit, added Cook-Torrance GGX PBR, MikkTSpace VEC4 TANGENT normal mapping, KHR_materials_ior + KHR_materials_transmission dielectric glass refraction, KHR_materials_sheen Charlie microfiber cloth & KHR_materials_specular dielectric F0/F90 tinting, dual-normal clearcoat + KHR_materials_clearcoat/emissive_strength, KHR_lights_punctual directional/point/spot lights, TEXCOORD_0/1 AO/PBR/KHR_texture_transform textures, HDR equirectangular IBL, and ACES filmic tone mapping.
+// Modified in 2026 by halthinks (ashen-engineX 0.2.9) from Ashen Core 0.1.0rc6: added KHR_materials_diffuse_transmission subsurface scattering in 16 samplers, added KHR_materials_anisotropy brushed metal GGX & KHR_materials_dispersion Abbe chromatic refraction, added KHR_materials_volume Beer-Lambert volumetric refraction, KHR_materials_iridescence Belcour & Barla thin-film Airy interference, KHR_materials_unlit, added Cook-Torrance GGX PBR, MikkTSpace VEC4 TANGENT normal mapping, KHR_materials_ior + KHR_materials_transmission dielectric glass refraction, KHR_materials_sheen Charlie microfiber cloth & KHR_materials_specular dielectric F0/F90 tinting, dual-normal clearcoat + KHR_materials_clearcoat/emissive_strength, KHR_lights_punctual directional/point/spot lights, TEXCOORD_0/1 AO/PBR/KHR_texture_transform textures, HDR equirectangular IBL, and ACES filmic tone mapping.
 in vec3 world_pos;
 in vec3 world_normal;
 in vec2 tex_uv;
@@ -80,6 +80,7 @@ uniform vec3 light_dir, light_color, eye, horizon;
 uniform float power, ambient, fog_density;
 uniform bool shadows_on;
 uniform bool pbr_enabled;
+uniform bool hdr_linear_output;
 uniform float exposure;
 uniform vec3 fill_color;
 uniform float fill_power;
@@ -657,9 +658,11 @@ void main() {
     vec3 base = max(albedo * tex_base * (1.0 + variation), vec3(0.0));
 
     vec3 rgb;
+    vec3 hdr_pre_tonemap = vec3(0.0);
     if (is_unlit != 0) {
         vec3 unlit_base = clamp(albedo * tex_base, vec3(0.0), vec3(1.0));
         rgb = pow(unlit_base, vec3(1.0 / 2.2));
+        hdr_pre_tonemap = pbr_enabled ? inverse_aces_filmic(unlit_base) : -log(max(vec3(1.0) - min(unlit_base, vec3(0.985)), vec3(1e-4)));
     } else if (!pbr_enabled) {
         float nl = max(dot(n, light_dir), 0.0);
         vec3 sky = has_env_map != 0
@@ -687,7 +690,8 @@ void main() {
         }
         radiance += mat_props.y * (.08 + .28 * rim) * ao * sky * base;
         radiance += emissive_term;
-        rgb = pow(1.0 - exp(-max(radiance, vec3(0.0))), vec3(1.0 / 2.2));
+        hdr_pre_tonemap = max(radiance, vec3(0.0));
+        rgb = pow(1.0 - exp(-hdr_pre_tonemap), vec3(1.0 / 2.2));
     } else {
         if (mat_props.z > 0.01) {
             float eps = 0.015;
@@ -920,7 +924,7 @@ void main() {
                             uv_c = clamp(clip_c.xy / clip_c.w * 0.5 + 0.5, vec2(0.002), vec2(0.998));
                         }
                         vec3 srgb_c = textureLod(scene_grab_map, uv_c, grab_lod).rgb;
-                        vec3 lin_c = inverse_aces_filmic(srgb_to_linear(srgb_c)) / max(exposure, 1e-4);
+                        vec3 lin_c = (hdr_linear_output ? max(srgb_c, vec3(0.0)) : inverse_aces_filmic(srgb_to_linear(srgb_c))) / max(exposure, 1e-4);
                         bg_disp[c] = lin_c[c];
                     } else if (has_env_map != 0) {
                         bg_disp[c] = sample_env_lod(refr_c, roughness * env_max_mip)[c];
@@ -954,7 +958,7 @@ void main() {
                         grab_uv = clamp(proj_uv, vec2(0.002), vec2(0.998));
                     }
                     vec3 grab_srgb = textureLod(scene_grab_map, grab_uv, grab_lod).rgb;
-                    bg_linear = inverse_aces_filmic(srgb_to_linear(grab_srgb)) / max(exposure, 1e-4);
+                    bg_linear = (hdr_linear_output ? max(grab_srgb, vec3(0.0)) : inverse_aces_filmic(srgb_to_linear(grab_srgb))) / max(exposure, 1e-4);
                 } else if (has_env_map != 0) {
                     bg_linear = sample_env_lod(refr_dir, roughness * env_max_mip);
                 } else {
@@ -965,8 +969,38 @@ void main() {
         }
 
         radiance += ibl * ao + transmitted_rad + emissive_term;
-        vec3 mapped = aces_filmic(max(radiance * exposure, vec3(0.0)));
+        hdr_pre_tonemap = clamp(max(radiance * exposure, vec3(0.0)), vec3(0.0), vec3(65000.0));
+        vec3 mapped = aces_filmic(hdr_pre_tonemap);
         rgb = pow(mapped, vec3(1.0 / 2.2));
+    }
+
+    float fog_factor = exp(-fog_density * length(eye - world_pos));
+    float out_a = (alpha_mode == 2) ? frag_alpha : 1.0;
+    if (hdr_linear_output) {
+        vec3 fog_lin;
+        if (has_env_map != 0 && env_background_on != 0 && fog_density > 0.0) {
+            vec3 fog_hdr = sample_env_lod(-v, max(env_max_mip * 0.35, 0.0));
+            fog_lin = pbr_enabled ? max(fog_hdr * exposure, vec3(0.0)) : max(fog_hdr, vec3(0.0));
+        } else {
+            vec3 h_lin = pow(clamp(horizon, vec3(0.0), vec3(0.985)), vec3(2.2));
+            fog_lin = pbr_enabled ? inverse_aces_filmic(h_lin) : -log(max(vec3(1.0) - h_lin, vec3(1e-4)));
+        }
+        vec3 hdr_out = mix(fog_lin, hdr_pre_tonemap, fog_factor);
+        if (!mirror_pass && mirror_enabled && reflectivity > 0.0) {
+            vec2 pos = world_pos.xy;
+            float d = length(eye - world_pos);
+            float w1 = sin(pos.y * 4.3 + pos.x * .69 + surface_time * 1.4);
+            float w2 = sin(pos.y * 11.7 - pos.x * 1.4 - surface_time * 1.85);
+            vec2 uv = gl_FragCoord.xy / viewport_px;
+            vec2 ripple = vec2(.0018 * (w1 + w2 * .44), .0052 * (w1 + w2 * .62)) / (1.0 + .025 * d);
+            vec3 reflected = texture(mirror_map, clamp(uv + ripple, vec2(.002), vec2(.998))).rgb;
+            vec3 refl_lin = pow(clamp(reflected, vec3(0.0), vec3(0.985)), vec3(2.2));
+            vec3 refl_hdr = pbr_enabled ? inverse_aces_filmic(refl_lin) : -log(max(vec3(1.0) - refl_lin, vec3(1e-4)));
+            float grazing = pow(clamp(1.0 - abs(dot(n, v)), 0.0, 1.0), 2.0);
+            hdr_out = mix(hdr_out, refl_hdr, reflectivity * (.20 + .79 * grazing));
+        }
+        out_color = vec4(clamp(hdr_out, vec3(0.0), vec3(65000.0)), out_a);
+        return;
     }
 
     vec3 fog_color = horizon;
@@ -976,7 +1010,7 @@ void main() {
             ? pow(aces_filmic(fog_hdr * exposure), vec3(1.0 / 2.2))
             : pow(1.0 - exp(-fog_hdr * exposure), vec3(1.0 / 2.2));
     }
-    rgb = mix(fog_color, rgb, exp(-fog_density * length(eye - world_pos)));
+    rgb = mix(fog_color, rgb, fog_factor);
     if (!mirror_pass && mirror_enabled && reflectivity > 0.0) {
         vec2 pos = world_pos.xy;
         float d = length(eye - world_pos);
@@ -988,6 +1022,5 @@ void main() {
         float grazing = pow(clamp(1.0 - abs(dot(n, v)), 0.0, 1.0), 2.0);
         rgb = mix(rgb, reflected, reflectivity * (.20 + .79 * grazing));
     }
-    float out_a = (alpha_mode == 2) ? frag_alpha : 1.0;
     out_color = vec4(rgb, out_a);
 }

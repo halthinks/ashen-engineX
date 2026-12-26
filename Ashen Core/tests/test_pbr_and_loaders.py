@@ -164,7 +164,7 @@ class PbrAndLoaderTests(unittest.TestCase):
     def test_version_and_pbr_sequence(self):
         import ashen_core
         from ashen_core import render_sequence
-        self.assertEqual(ashen_core.__version__, "0.2.8")
+        self.assertEqual(ashen_core.__version__, "0.2.9")
         scene = Scene(pbr=True, exposure=1.1)
         scene.add(box(1.0, 1.0, 1.0), Material("#d6a856", roughness=0.25, metallic=0.9, clearcoat=0.5))
         with tempfile.TemporaryDirectory() as tmp, Renderer(96, 64, shadow_size=128, samples=1) as renderer:
@@ -2391,6 +2391,123 @@ class PbrAndLoaderTests(unittest.TestCase):
             self.assertLessEqual(int(img[32, 36].max()), 18)
             self.assertGreater(int(img[32, 60, 2]), 110)
             self.assertGreater(int(img[32, 60, 2]), int(img[32, 60, 0]) + 70)
+
+    def test_khr_materials_emissive_strength_linear_factor_fidelity(self):
+        """Verify GLB emissiveFactor * emissiveStrength preserves exact IEEE-754 linear RGB ratios."""
+        with tempfile.TemporaryDirectory() as tmp:
+            pos = np.array([[-0.8, -0.8, 0.0], [0.8, -0.8, 0.0], [0.0, 0.9, 0.0]], dtype="<f4").tobytes()
+            bin_blob = pos + b"\x00" * ((4 - len(pos) % 4) % 4)
+            gltf = {
+                "asset": {"version": "2.0"},
+                "extensionsUsed": ["KHR_materials_emissive_strength"],
+                "extensionsRequired": ["KHR_materials_emissive_strength"],
+                "scene": 0,
+                "scenes": [{"nodes": [0]}],
+                "nodes": [{"mesh": 0}],
+                "meshes": [{"primitives": [{"attributes": {"POSITION": 0}, "material": 0}]}],
+                "materials": [{
+                    "pbrMetallicRoughness": {"baseColorFactor": [0.02, 0.02, 0.02, 1.0]},
+                    "emissiveFactor": [0.12, 0.04, 0.02],
+                    "extensions": {"KHR_materials_emissive_strength": {"emissiveStrength": 25.0}},
+                }],
+                "bufferViews": [{"buffer": 0, "byteOffset": 0, "byteLength": len(pos)}],
+                "accessors": [{"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3"}],
+                "buffers": [{"byteLength": len(bin_blob)}],
+            }
+            jb = json.dumps(gltf).encode("utf-8")
+            jb += b" " * ((4 - len(jb) % 4) % 4)
+            p_glb = Path(tmp) / "exact_linear_emissive.glb"
+            p_glb.write_bytes(
+                struct.pack("<4sII", b"glTF", 2, 12 + 8 + len(jb) + 8 + len(bin_blob))
+                + struct.pack("<II", len(jb), 0x4E4F534A) + jb
+                + struct.pack("<II", len(bin_blob), 0x004E4942) + bin_blob
+            )
+            _, mat = load_glb(p_glb, y_up_to_z_up=False)[0]
+            lin_rgb = mat.emissive_linear_rgb()
+            np.testing.assert_allclose(lin_rgb, [3.0, 1.0, 0.5], rtol=1e-6, atol=1e-6)
+
+    def test_hdr_bloom_pyramid_monotonic_and_subthreshold_isolation(self):
+        """Verify sub-threshold SDR emitters stay crisp while HDR emissiveStrength produces monotonic multi-mip halos."""
+        cam = Camera.look_at((0.0, -3.2, 0.0), (0.0, 0.0, 0.0), fov=40.0)
+
+        def _make(strength: float, bloom: float) -> Scene:
+            sc = Scene(
+                sun=Sun(direction=(0.0, 0.0, 1.0), power=0.0),
+                ambient=0.0, fog=0.0, horizon=(0.0, 0.0, 0.0), zenith=(0.0, 0.0, 0.0),
+                pbr=True, fill_power=0.0, exposure=1.0,
+                bloom_strength=bloom, bloom_threshold=1.0, bloom_knee=0.25, bloom_radius=1.0,
+            )
+            sc.add(
+                cylinder(0.16, 0.9, sides=24),
+                Material("#050505", roughness=0.4, emissive="#ff661a", emissive_color=(1.0, 0.35, 0.08), emissive_strength=strength),
+                position=(0.0, 0.0, -0.45),
+            )
+            return sc
+
+        for msaa in (1, 2):
+            with Renderer(180, 120, shadow_size=256, samples=msaa) as renderer:
+                img_off = renderer.render(_make(20.0, 0.0), cam)
+                img_sdr = renderer.render(_make(0.4, 0.35), cam)
+                img_hdr6 = renderer.render(_make(6.0, 0.35), cam)
+                img_hdr24 = renderer.render(_make(24.0, 0.35), cam)
+                halo_off = float(img_off[60, 56:72, 0].mean())
+                halo_sdr = float(img_sdr[60, 56:72, 0].mean())
+                halo_hdr6 = float(img_hdr6[60, 56:72, 0].mean())
+                halo_hdr24 = float(img_hdr24[60, 56:72, 0].mean())
+                self.assertLess(halo_off, 1.0)
+                self.assertLess(halo_sdr, 1.5)
+                self.assertGreater(halo_hdr6, halo_sdr + 40.0)
+                self.assertGreater(halo_hdr24, halo_hdr6 + 20.0)
+
+    def test_hdr_bloom_through_transmissive_dispersive_glass(self):
+        """Verify an HDR filament seen through refractive BLEND glass preserves >1.0 RGBA16F grab radiance and blooms."""
+        cam = Camera.look_at((0.0, -3.2, 0.0), (0.0, 0.0, 0.0), fov=40.0)
+
+        def _glass_bloom_scene(bloom: float) -> Scene:
+            sc = Scene(
+                sun=Sun(direction=(0.0, 0.0, 1.0), power=0.0),
+                ambient=0.0, fog=0.0, horizon=(0.0, 0.0, 0.0), zenith=(0.0, 0.0, 0.0),
+                pbr=True, fill_power=0.0, exposure=1.0,
+                bloom_strength=bloom, bloom_threshold=1.0, bloom_knee=0.3, bloom_radius=1.0,
+            )
+            sc.add(
+                cylinder(0.15, 0.85, sides=24),
+                Material("#040404", roughness=0.3, emissive="#22ccff", emissive_color=(0.12, 0.78, 1.0), emissive_strength=22.0),
+                position=(0.0, 0.45, -0.42),
+            )
+            sc.add(
+                box(1.8, 0.08, 1.4),
+                Material(
+                    "#f8fcff", roughness=0.04, metallic=0.0, alpha=0.25, alpha_mode="BLEND",
+                    ior=1.52, transmission=0.95, dispersion=0.35,
+                ),
+                position=(0.0, -0.25, -0.70),
+                casts_shadow=False,
+            )
+            return sc
+
+        with Renderer(180, 120, shadow_size=256, samples=1) as renderer:
+            no_b = renderer.render(_glass_bloom_scene(0.0), cam)
+            with_b = renderer.render(_glass_bloom_scene(0.38), cam)
+            # Halo outside the refracted filament silhouette inside the dark glass window
+            halo_before = float(no_b[60, 52:68, 2].mean())
+            halo_after = float(with_b[60, 52:68, 2].mean())
+            self.assertLess(halo_before, 12.0)
+            self.assertGreater(halo_after, halo_before + 120.0)
+
+    def test_videotoolbox_codec_cli_and_output_args(self):
+        """Verify VideoToolbox hardware encoder argument construction and suffix contracts."""
+        from ashen_core.output import _codec_output_args, _resolve_codec_and_preset
+        c_hevc, _ = _resolve_codec_and_preset("hevc_videotoolbox", 17, "fast")
+        self.assertEqual(c_hevc, "hevc_videotoolbox")
+        args_hevc = _codec_output_args(c_hevc, "fast", 17, Path("/tmp/test_vt.mp4"))
+        self.assertIn("hevc_videotoolbox", args_hevc)
+        self.assertIn("hvc1", args_hevc)
+        c_pr, _ = _resolve_codec_and_preset("prores_videotoolbox", 17, "medium")
+        self.assertEqual(c_pr, "prores_videotoolbox")
+        args_pr = _codec_output_args(c_pr, "medium", 17, Path("/tmp/test_vt.mov"))
+        self.assertIn("prores_videotoolbox", args_pr)
+        self.assertIn("apl0", args_pr)
 
 
 if __name__ == "__main__":

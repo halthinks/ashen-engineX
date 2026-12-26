@@ -358,7 +358,7 @@ def build_ffmpeg_cmd(width: int, height: int, fps: int, codec: str, bitrate: str
         "scale=in_range=pc:out_color_matrix=bt709:out_range=tv:flags=accurate_rnd+full_chroma_int,"
         "setparams=range=tv:colorspace=bt709:color_primaries=bt709:color_trc=bt709"
     )
-    pix_fmt = "yuv422p10le" if codec == "prores" else "yuv420p"
+    pix_fmt = "yuv422p10le" if codec in ("prores", "prores_videotoolbox") else "yuv420p"
     color_tags = [
         "-colorspace", "bt709",
         "-color_primaries", "bt709",
@@ -374,6 +374,23 @@ def build_ffmpeg_cmd(width: int, height: int, fps: int, codec: str, bitrate: str
         return base + [
             "-c:v", "prores_ks", "-profile:v", "2", "-vendor", "apl0",
             *color_tags, "-f", "mov", out_path,
+        ]
+    if codec == "prores_videotoolbox":
+        return base + [
+            "-c:v", "prores_videotoolbox", "-profile:v", "2", "-allow_sw", "1", "-vendor", "apl0",
+            *color_tags, "-f", "mov", out_path,
+        ]
+    if codec == "hevc_videotoolbox":
+        return base + [
+            "-c:v", "hevc_videotoolbox", "-allow_sw", "1", "-b:v", bitrate,
+            *color_tags, "-tag:v", "hvc1", "-movflags", "+faststart",
+            out_path,
+        ]
+    if codec == "h264_videotoolbox":
+        return base + [
+            "-c:v", "h264_videotoolbox", "-profile:v", "high", "-allow_sw", "1", "-b:v", bitrate,
+            *color_tags, "-movflags", "+faststart",
+            out_path,
         ]
     if codec == "hevc_nvenc":
         return base + [
@@ -407,7 +424,7 @@ def main() -> None:
     ap.add_argument("--height", type=int, default=4320)
     ap.add_argument("--fps", type=int, default=24)
     ap.add_argument("--duration", type=float, default=10.0)
-    ap.add_argument("--codec", choices=("hevc_nvenc", "h264_nvenc", "libx265", "libx264", "prores"), default="hevc_nvenc")
+    ap.add_argument("--codec", choices=("hevc_nvenc", "h264_nvenc", "hevc_videotoolbox", "h264_videotoolbox", "prores_videotoolbox", "libx265", "libx264", "prores"), default="hevc_nvenc")
     ap.add_argument("--bitrate", default="90M")
     ap.add_argument("--out", default="ashen_8k_demo.mp4")
     ap.add_argument("--audio", default=None, help="Optional audio file to mux via AAC 320k")

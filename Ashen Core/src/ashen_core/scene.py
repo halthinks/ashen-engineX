@@ -1,4 +1,4 @@
-# Modified in 2026 by halthinks (ashen-engineX 0.2.8) from Ashen Core 0.1.0rc6:
+# Modified in 2026 by halthinks (ashen-engineX 0.2.9) from Ashen Core 0.1.0rc6:
 # added TextureMap, EnvironmentMap, UVTransform, PunctualLight, Mesh.uvs/uvs1/tangents + compute_tangents(), PBR/clearcoat/IOR/transmission/sheen/specular/alpha/UV Material fields, Camera roll, and Scene HDR IBL & KHR_lights_punctual controls.
 """Scene data and coordinate conventions for Ashen Core."""
 from dataclasses import dataclass, field
@@ -429,6 +429,7 @@ class Material:
     diffuse_transmission_color_uv_transform: UVTransform | None = None
     diffuse_transmission_uv_set: int = 0
     diffuse_transmission_color_uv_set: int = 0
+    emissive_color: tuple[float, float, float] | str | None = None
 
     def __post_init__(self):
         _validate_hex_rgb(self.color, "color")
@@ -462,6 +463,8 @@ class Material:
         object.__setattr__(self, "specular_color", _validate_rgb_factor(self.specular_color, "specular_color", clamp_upper=False))
         object.__setattr__(self, "attenuation_color", _validate_rgb_factor(self.attenuation_color, "attenuation_color", clamp_upper=True))
         object.__setattr__(self, "diffuse_transmission_color", _validate_rgb_factor(self.diffuse_transmission_color, "diffuse_transmission_color", clamp_upper=True))
+        if self.emissive_color is not None:
+            object.__setattr__(self, "emissive_color", _validate_rgb_factor(self.emissive_color, "emissive_color", clamp_upper=True))
         if not isinstance(self.unlit, bool):
             raise ValueError("unlit must be a bool")
         for nonneg_val, nonneg_label in (
@@ -648,6 +651,8 @@ class Material:
     def emissive_linear_rgb(self):
         if self.emissive_strength <= 0.0:
             return np.zeros(3, dtype=float)
+        if self.emissive_color is not None:
+            return np.asarray(self.emissive_color, dtype=float) * float(self.emissive_strength)
         return _hex_to_linear_rgb(self.emissive) * float(self.emissive_strength)
 
 
@@ -933,10 +938,25 @@ class Scene:
     env_intensity: float = 1.0
     env_rotation: float = 0.0
     env_background: bool = True
+    bloom_strength: float = 0.0
+    bloom_threshold: float = 1.0
+    bloom_knee: float = 0.5
+    bloom_radius: float = 0.85
     lights: list[PunctualLight] = field(default_factory=list)
     objects: list = field(default_factory=list, init=False)
 
     def __post_init__(self):
+        for bval, blabel in (
+            (self.bloom_strength, "bloom_strength"),
+            (self.bloom_threshold, "bloom_threshold"),
+            (self.bloom_knee, "bloom_knee"),
+        ):
+            if isinstance(bval, bool) or not isinstance(bval, (int, float)) or not math.isfinite(float(bval)) or float(bval) < 0.0:
+                raise ValueError(f"Scene.{blabel} must be finite and nonnegative")
+            setattr(self, blabel, float(bval))
+        if isinstance(self.bloom_radius, bool) or not isinstance(self.bloom_radius, (int, float)) or not math.isfinite(float(self.bloom_radius)) or not (0.0 <= float(self.bloom_radius) <= 1.5):
+            raise ValueError("Scene.bloom_radius must be finite and lie in [0.0, 1.5]")
+        self.bloom_radius = float(self.bloom_radius)
         if isinstance(self.lights, (str, bytes)) or not hasattr(self.lights, "__iter__"):
             raise TypeError("Scene.lights must be a sequence of PunctualLight instances")
         parsed_lights = list(self.lights)

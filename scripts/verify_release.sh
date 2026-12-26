@@ -82,13 +82,16 @@ PYTHONPATH="${CORE_DIR}/src" \
     python3 "${REPO_ROOT}/examples/diffuse_transmission_4k_prores.py" \
     --out "${TMP_SMOKE}/v028_4k_smoke" --width 320 --height 180 --fps 8 --seconds 0.25 --samples 1 --shadow-size 256
 PYTHONPATH="${CORE_DIR}/src" \
+    python3 "${REPO_ROOT}/examples/emissive_strength_hdr_bloom_4k_prores.py" \
+    --out "${TMP_SMOKE}/v029_4k_smoke" --width 320 --height 180 --fps 8 --seconds 0.25 --samples 1 --shadow-size 256
+PYTHONPATH="${CORE_DIR}/src" \
     python3 "${REPO_ROOT}/examples/nvenc_8k_stream.py" \
     --width 320 --height 180 --duration 0.5 --fps 8 --codec libx264 --keyframe "${TMP_SMOKE}/key.png"
 PYTHONPATH="${CORE_DIR}/src" \
     python3 "${REPO_ROOT}/examples/nvenc_8k_stream.py" \
     --width 320 --height 180 --duration 0.5 --fps 8 --codec libx264 --out "${TMP_SMOKE}/stream.mp4"
 
-echo "==> [7/7] Building release artifacts (Ashen-Core-X-0.2.8.zip, wheel, sdist & SHA256SUMS.txt)..."
+echo "==> [7/7] Building release artifacts (Ashen-Core-X-0.2.9.zip, wheel, sdist & SHA256SUMS.txt)..."
 rm -rf -- "${OUT_DIR}" "${CORE_DIR}/build" "${CORE_DIR}/src/ashen_core.egg-info"
 mkdir -p -- "${OUT_DIR}"
 
@@ -116,13 +119,17 @@ with tempfile.TemporaryDirectory() as check_dir:
         zf.extractall(check_dir)
     subprocess.run([sys.executable, str(Path(check_dir) / "Ashen Core" / "first_shot.py"), "--verify-only"], check=True)
 print(f"    Packaged & verified {len(all_names)} Core files -> {zip_out.name}")
-' "${CORE_DIR}" "${OUT_DIR}/Ashen-Core-X-0.2.8.zip"
+' "${CORE_DIR}" "${OUT_DIR}/Ashen-Core-X-0.2.9.zip"
 
-BUILD_ISO_FLAG="--no-build-isolation"
-if ! python3 -c "import setuptools, packaging.licenses" >/dev/null 2>&1; then
-    BUILD_ISO_FLAG=""
+if python3 -m pip --version >/dev/null 2>&1; then
+    BUILD_ISO_FLAG="--no-build-isolation"
+    if ! python3 -c "import setuptools, packaging.licenses" >/dev/null 2>&1; then
+        BUILD_ISO_FLAG=""
+    fi
+    python3 -m pip wheel --no-deps ${BUILD_ISO_FLAG} -w "${OUT_DIR}" "${CORE_DIR}"
+else
+    (cd "${CORE_DIR}" && python3 -c 'import setuptools.build_meta as bm, sys; bm.build_wheel(sys.argv[1])' "${OUT_DIR}")
 fi
-python3 -m pip wheel --no-deps ${BUILD_ISO_FLAG} -w "${OUT_DIR}" "${CORE_DIR}"
 (cd "${CORE_DIR}" && python3 -c 'import setuptools.build_meta as bm, sys; bm.build_sdist(sys.argv[1])' "${OUT_DIR}")
 rm -rf -- "${CORE_DIR}/build" "${CORE_DIR}/src/ashen_core.egg-info"
 
@@ -155,7 +162,7 @@ python3 -c '
 import hashlib, sys
 from pathlib import Path
 out = Path(sys.argv[1])
-files = [out / "Ashen-Core-X-0.2.8.zip", *sorted(out.glob("*.whl")), *sorted(out.glob("*.tar.gz"))]
+files = [out / "Ashen-Core-X-0.2.9.zip", *sorted(out.glob("*.whl")), *sorted(out.glob("*.tar.gz"))]
 lines = []
 for f in files:
     d = hashlib.sha256(f.read_bytes()).hexdigest()
