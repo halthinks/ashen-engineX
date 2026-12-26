@@ -1,5 +1,5 @@
 #version 330
-// Modified in 2026 by halthinks (ashen-engineX 0.2.7) from Ashen Core 0.1.0rc6: added KHR_materials_anisotropy brushed metal GGX & KHR_materials_dispersion Abbe chromatic refraction, added KHR_materials_volume Beer-Lambert volumetric refraction, KHR_materials_iridescence Belcour & Barla thin-film Airy interference, KHR_materials_unlit, added Cook-Torrance GGX PBR, MikkTSpace VEC4 TANGENT normal mapping, KHR_materials_ior + KHR_materials_transmission dielectric glass refraction, KHR_materials_sheen Charlie microfiber cloth & KHR_materials_specular dielectric F0/F90 tinting, dual-normal clearcoat + KHR_materials_clearcoat/emissive_strength, KHR_lights_punctual directional/point/spot lights, TEXCOORD_0/1 AO/PBR/KHR_texture_transform textures, HDR equirectangular IBL, and ACES filmic tone mapping.
+// Modified in 2026 by halthinks (ashen-engineX 0.2.8) from Ashen Core 0.1.0rc6: added KHR_materials_diffuse_transmission subsurface scattering in 16 samplers, added KHR_materials_anisotropy brushed metal GGX & KHR_materials_dispersion Abbe chromatic refraction, added KHR_materials_volume Beer-Lambert volumetric refraction, KHR_materials_iridescence Belcour & Barla thin-film Airy interference, KHR_materials_unlit, added Cook-Torrance GGX PBR, MikkTSpace VEC4 TANGENT normal mapping, KHR_materials_ior + KHR_materials_transmission dielectric glass refraction, KHR_materials_sheen Charlie microfiber cloth & KHR_materials_specular dielectric F0/F90 tinting, dual-normal clearcoat + KHR_materials_clearcoat/emissive_strength, KHR_lights_punctual directional/point/spot lights, TEXCOORD_0/1 AO/PBR/KHR_texture_transform textures, HDR equirectangular IBL, and ACES filmic tone mapping.
 in vec3 world_pos;
 in vec3 world_normal;
 in vec2 tex_uv;
@@ -25,6 +25,7 @@ uniform sampler2D emissive_map;
 uniform sampler2D anisotropy_map;
 uniform sampler2D env_map;
 uniform mat4 camera_matrix;
+uniform mat4 sun_matrix;
 uniform sampler2D clearcoat_map;
 uniform sampler2D iridescence_map;
 uniform sampler2D clearcoat_normal_map;
@@ -38,6 +39,7 @@ uniform ivec2 sheen_tex_flags;
 uniform ivec2 spec_tex_flags;
 uniform ivec2 trans_vol_tex_flags;
 uniform ivec2 irid_tex_flags;
+uniform ivec2 dt_tex_flags;
 uniform int has_occlusion_map;
 uniform int has_anisotropy_map;
 uniform int has_scene_grab;
@@ -54,6 +56,8 @@ uniform vec2 iridescence_thickness_range;
 uniform float anisotropy_strength;
 uniform vec2 anisotropy_rotation_cs;
 uniform float dispersion_factor;
+uniform float diffuse_transmission_factor;
+uniform vec3 diffuse_transmission_color_factor;
 uniform vec3 sheen_color_factor;
 uniform float sheen_roughness_factor;
 uniform float specular_factor;
@@ -63,9 +67,9 @@ uniform int env_background_on;
 uniform float env_intensity;
 uniform float env_rot_rad;
 uniform float env_max_mip;
-uniform vec4 uv_mat[17];
-uniform vec2 uv_off[17];
-uniform int uv_set[17];
+uniform vec4 uv_mat[19];
+uniform vec2 uv_off[19];
+uniform int uv_set[19];
 uniform float normal_scale;
 uniform float clearcoat_normal_scale;
 uniform float occlusion_strength;
@@ -237,19 +241,14 @@ float grain(vec3 p) {
     return result;
 }
 
-float visibility() {
-    float safe_w = abs(light_clip.w) > 1e-6 ? light_clip.w : 1.0;
-    vec3 uv = light_clip.xyz / safe_w * 0.5 + 0.5;
-    vec3 plane = cross(dFdx(uv), dFdy(uv));
-    if (!shadows_on || abs(light_clip.w) <= 1e-6 || any(lessThan(uv, vec3(0))) || any(greaterThan(uv, vec3(1))))
+float visibility_point(vec4 clip_pos, vec2 depthPerTexel) {
+    float safe_w = abs(clip_pos.w) > 1e-6 ? clip_pos.w : 1.0;
+    vec3 uv = clip_pos.xyz / safe_w * 0.5 + 0.5;
+    if (!shadows_on || abs(clip_pos.w) <= 1e-6 || any(lessThan(uv, vec3(0))) || any(greaterThan(uv, vec3(1))))
         return 1.0;
     ivec2 size = textureSize(shadow_map, 0);
     vec2 texelPosition = uv.xy * vec2(size);
     ivec2 center = ivec2(floor(texelPosition));
-    vec2 depthPerTexel = vec2(0);
-    if (abs(plane.z) > 1e-6 * length(plane))
-        depthPerTexel = -plane.xy / plane.z / vec2(size);
-
     float raster_ulp = 1.25e-8 * float(max(size.x, size.y));
     float tolerance = 0.000002 + raster_ulp + min(dot(abs(depthPerTexel), vec2(1.0 / 128.0)), 0.00008);
     float sum = 0.0;
@@ -268,6 +267,17 @@ float visibility() {
         }
     }
     return sum / 9.0;
+}
+
+float visibility() {
+    float safe_w = abs(light_clip.w) > 1e-6 ? light_clip.w : 1.0;
+    vec3 uv = light_clip.xyz / safe_w * 0.5 + 0.5;
+    vec3 plane = cross(dFdx(uv), dFdy(uv));
+    ivec2 size = textureSize(shadow_map, 0);
+    vec2 depthPerTexel = vec2(0);
+    if (abs(plane.z) > 1e-6 * length(plane))
+        depthPerTexel = -plane.xy / plane.z / vec2(size);
+    return visibility_point(light_clip, depthPerTexel);
 }
 
 float distribution_ggx(float ndh, float roughness) {
@@ -423,8 +433,9 @@ vec3 sample_studio_ibl(vec3 r, float roughness, vec3 key_dir, vec3 key_col, vec3
 }
 
 vec3 evaluate_pbr_light(
-    vec3 n, vec3 n_coat, vec3 v, vec3 l, vec3 l_radiance,
+    vec3 n, vec3 n_coat, vec3 v, vec3 l, vec3 l_radiance_front, vec3 l_radiance_back,
     vec3 base, float roughness, float metallic, float trans,
+    float dt_fac, vec3 dt_atten_col,
     vec3 f0, float f90,
     vec3 sheen_col, float sheen_rough, bool has_sheen,
     float irid_fac, float irid_n, float irid_nm,
@@ -466,7 +477,7 @@ vec3 evaluate_pbr_light(
             float g = geometry_smith(ndv, ndl, roughness);
             spec = (d * g * f) / max(4.0 * ndv * ndl, 1e-4);
         }
-        vec3 kd = vec3(1.0 - f_max) * (1.0 - metallic) * (1.0 - trans);
+        vec3 kd = vec3(1.0 - f_max) * (1.0 - metallic) * (1.0 - trans) * (1.0 - dt_fac);
         vec3 base_lobe = kd * base / PI + spec;
 
         if (has_sheen) {
@@ -477,7 +488,28 @@ vec3 evaluate_pbr_light(
             vec3 sheen_spec = sheen_col * distribution_charlie(sheen_rough, ndh) * visibility_sheen(ndl, ndv);
             base_lobe = base_lobe * sheen_scaling + sheen_spec;
         }
-        out_rad = base_lobe * l_radiance * ndl;
+        out_rad = base_lobe * l_radiance_front * ndl;
+    }
+
+    if (dt_fac > 1e-5) {
+        float ndl_back = max(dot(-n, l), 0.0);
+        if (ndl_back > 0.0) {
+            vec3 f_bt = fresnel_schlick_f90(ndv, f0, f90);
+            if (irid_fac > 1e-4) {
+                float outside_n_bt = (coat > 0.001) ? mix(1.0, 1.5, coat) : 1.0;
+                vec3 f_irid_bt = eval_iridescence(outside_n_bt, irid_n, ndv, irid_nm, f0);
+                f_bt = mix(f_bt, f_irid_bt, irid_fac);
+            }
+            float f_bt_max = clamp(max(f_bt.r, max(f_bt.g, f_bt.b)), 0.0, 1.0);
+            vec3 k_dt = vec3(1.0 - f_bt_max) * (1.0 - metallic) * (1.0 - trans) * dt_fac;
+            vec3 btdf_lobe = k_dt * dt_atten_col / PI;
+            if (has_sheen) {
+                float sheen_max_bt = max(sheen_col.r, max(sheen_col.g, sheen_col.b));
+                float e_v_bt = sheen_directional_albedo(ndv, sheen_rough);
+                btdf_lobe *= clamp(1.0 - sheen_max_bt * e_v_bt, 0.0, 1.0);
+            }
+            out_rad += btdf_lobe * l_radiance_back * ndl_back;
+        }
     }
 
     if (coat > 0.001) {
@@ -492,7 +524,7 @@ vec3 evaluate_pbr_light(
             float dc = distribution_ggx(ndh_c, coat_rough);
             float gc = geometry_smith(ndv_c, ndl_c, coat_rough);
             vec3 coat_spec = (dc * gc * fc) / max(4.0 * ndv_c * ndl_c, 1e-4);
-            out_rad += coat_spec * l_radiance * ndl_c;
+            out_rad += coat_spec * l_radiance_front * ndl_c;
         }
     }
     return out_rad;
@@ -581,6 +613,8 @@ void main() {
     vec2 uv_irid = slot_uv(14);
     vec2 uv_irid_thick = slot_uv(15);
     vec2 uv_aniso = slot_uv(16);
+    vec2 uv_dt = slot_uv(17);
+    vec2 uv_dt_col = slot_uv(18);
 
     vec4 base_sample = tex_flags.x != 0 ? texture(base_color_map, uv_base) : vec4(1.0);
     float frag_alpha = clamp(base_alpha * base_sample.a, 0.0, 1.0);
@@ -681,6 +715,28 @@ void main() {
             thickness_factor * (trans_vol_tex_flags.y != 0 ? texture(transmission_map, uv_thick).g : 1.0),
             0.0
         );
+        float dt_fac = clamp(
+            diffuse_transmission_factor * (dt_tex_flags.x != 0 ? texture(transmission_map, uv_dt).a : 1.0),
+            0.0,
+            1.0
+        );
+        vec3 dt_col = clamp(
+            diffuse_transmission_color_factor * (
+                dt_tex_flags.y != 0
+                    ? srgb_to_linear(vec3(
+                        texture(clearcoat_map, uv_dt_col).b,
+                        texture(iridescence_map, uv_dt_col).b,
+                        texture(transmission_map, uv_dt_col).b
+                    ))
+                    : vec3(1.0)
+            ),
+            vec3(0.0),
+            vec3(1.0)
+        );
+        vec3 dt_vol_atten = (vol_thick > 0.0)
+            ? exp(-max(volume_attenuation, vec3(0.0)) * vol_thick)
+            : vec3(1.0);
+        vec3 dt_atten_col = dt_col * dt_vol_atten;
         float irid_fac = clamp(
             iridescence_factor * (irid_tex_flags.x != 0 ? texture(iridescence_map, uv_irid).r : 1.0),
             0.0,
@@ -753,15 +809,21 @@ void main() {
         vec3 r_coat = reflect(-v, n_coat);
 
         vec3 fill_dir = normalize(vec3(-light_dir.x, -light_dir.y, max(0.32, light_dir.z * 0.65)));
+        float lit_back = (dt_fac > 1e-5 && vol_thick > 0.0 && dot(-n, light_dir) > 0.0)
+            ? visibility_point(sun_matrix * vec4(world_pos + light_dir * (vol_thick * 1.05), 1.0), vec2(0.0))
+            : lit;
 
         vec3 radiance = evaluate_pbr_light(
-            n, n_coat, v, light_dir, light_color * power * lit,
-            base, roughness, metallic, trans, f0, f90, sheen_col, sheen_rough, has_sheen,
+            n, n_coat, v, light_dir, light_color * power * lit, light_color * power * lit_back,
+            base, roughness, metallic, trans, dt_fac, dt_atten_col,
+            f0, f90, sheen_col, sheen_rough, has_sheen,
             irid_fac, iridescence_ior, irid_nm, aniso_val, aniso_t, aniso_b, coat_val, coat_rough
         );
+        vec3 fill_rad = fill_color * fill_power;
         radiance += evaluate_pbr_light(
-            n, n_coat, v, fill_dir, fill_color * fill_power,
-            base, roughness, metallic, trans, f0, f90, sheen_col, sheen_rough, has_sheen,
+            n, n_coat, v, fill_dir, fill_rad, fill_rad,
+            base, roughness, metallic, trans, dt_fac, dt_atten_col,
+            f0, f90, sheen_col, sheen_rough, has_sheen,
             irid_fac, iridescence_ior, irid_nm, aniso_val, aniso_t, aniso_b, coat_val, coat_rough
         );
         for (int li = 0; li < MAX_PUNCTUAL_LIGHTS; ++li) {
@@ -770,8 +832,9 @@ void main() {
             vec3 pl_rad;
             if (sample_punctual_light(li, world_pos, pl_dir, pl_rad)) {
                 radiance += evaluate_pbr_light(
-                    n, n_coat, v, pl_dir, pl_rad,
-                    base, roughness, metallic, trans, f0, f90, sheen_col, sheen_rough, has_sheen,
+                    n, n_coat, v, pl_dir, pl_rad, pl_rad,
+                    base, roughness, metallic, trans, dt_fac, dt_atten_col,
+                    f0, f90, sheen_col, sheen_rough, has_sheen,
                     irid_fac, iridescence_ior, irid_nm, aniso_val, aniso_t, aniso_b, coat_val, coat_rough
                 );
             }
@@ -784,8 +847,10 @@ void main() {
             f_ibl = mix(f_ibl, f_irid_ibl, irid_fac);
         }
         float f_ibl_max = clamp(max(f_ibl.r, max(f_ibl.g, f_ibl.b)), 0.0, 1.0);
-        vec3 kd_ibl = vec3(1.0 - f_ibl_max) * (1.0 - metallic) * (1.0 - trans);
-        vec3 kt_ibl = vec3(1.0 - f_ibl_max) * (1.0 - metallic) * trans;
+        vec3 non_spec_ibl = vec3(1.0 - f_ibl_max) * (1.0 - metallic);
+        vec3 kd_ibl = non_spec_ibl * (1.0 - trans) * (1.0 - dt_fac);
+        vec3 kdt_ibl = non_spec_ibl * (1.0 - trans) * dt_fac;
+        vec3 kt_ibl = non_spec_ibl * trans;
         float sheen_ibl_weight = has_sheen ? sheen_directional_albedo(ndv, sheen_rough) : 0.0;
         float sheen_max = max(sheen_col.r, max(sheen_col.g, sheen_col.b));
         float sheen_ibl_scale = has_sheen ? clamp(1.0 - sheen_max * sheen_ibl_weight, 0.0, 1.0) : 1.0;
@@ -794,8 +859,10 @@ void main() {
         vec3 ibl;
         if (has_env_map != 0) {
             vec3 irr_env = sample_env_irradiance(n);
+            vec3 back_irr_env = (dt_fac > 1e-5) ? sample_env_irradiance(-n) : vec3(0.0);
             vec3 spec_env = sample_env_lod(r_spec, roughness * env_max_mip);
-            ibl = (kd_ibl * base * irr_env + f_ibl * spec_env) * sheen_ibl_scale;
+            vec3 diff_ibl = kd_ibl * base * irr_env + kdt_ibl * dt_atten_col * back_irr_env;
+            ibl = (diff_ibl + f_ibl * spec_env) * sheen_ibl_scale;
             if (has_sheen) {
                 vec3 sheen_env = sample_env_lod(r, mix(0.35, 0.9, sheen_rough) * env_max_mip);
                 ibl += sheen_col * sheen_ibl_weight * mix(irr_env, sheen_env, 0.55);
@@ -808,8 +875,10 @@ void main() {
             }
         } else {
             vec3 irr_env = mix(horizon * 0.22, horizon * 0.65 + fill_color * 0.28, 0.5 + 0.5 * n.z);
+            vec3 back_irr_env = mix(horizon * 0.22, horizon * 0.65 + fill_color * 0.28, 0.5 - 0.5 * n.z);
             vec3 spec_env = sample_studio_ibl(r_spec, roughness, light_dir, light_color, fill_dir, fill_color);
-            ibl = (kd_ibl * base * irr_env + f_ibl * spec_env) * max(ambient, 0.12) * sheen_ibl_scale;
+            vec3 diff_ibl = kd_ibl * base * irr_env + kdt_ibl * dt_atten_col * back_irr_env;
+            ibl = (diff_ibl + f_ibl * spec_env) * max(ambient, 0.12) * sheen_ibl_scale;
             if (has_sheen) {
                 vec3 sheen_env = sample_studio_ibl(r, sheen_rough, light_dir, light_color, fill_dir, fill_color);
                 ibl += sheen_col * sheen_ibl_weight * mix(irr_env, sheen_env, 0.55) * max(ambient * 1.25, 0.22);

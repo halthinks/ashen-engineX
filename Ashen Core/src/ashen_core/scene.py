@@ -1,4 +1,4 @@
-# Modified in 2026 by halthinks (ashen-engineX 0.2.7) from Ashen Core 0.1.0rc6:
+# Modified in 2026 by halthinks (ashen-engineX 0.2.8) from Ashen Core 0.1.0rc6:
 # added TextureMap, EnvironmentMap, UVTransform, PunctualLight, Mesh.uvs/uvs1/tangents + compute_tangents(), PBR/clearcoat/IOR/transmission/sheen/specular/alpha/UV Material fields, Camera roll, and Scene HDR IBL & KHR_lights_punctual controls.
 """Scene data and coordinate conventions for Ashen Core."""
 from dataclasses import dataclass, field
@@ -421,6 +421,14 @@ class Material:
     anisotropy_uv_transform: UVTransform | None = None
     anisotropy_uv_set: int = 0
     dispersion: float = 0.0
+    diffuse_transmission: float = 0.0
+    diffuse_transmission_color: tuple[float, float, float] | str = (1.0, 1.0, 1.0)
+    diffuse_transmission_texture: TextureMap | None = None
+    diffuse_transmission_color_texture: TextureMap | None = None
+    diffuse_transmission_uv_transform: UVTransform | None = None
+    diffuse_transmission_color_uv_transform: UVTransform | None = None
+    diffuse_transmission_uv_set: int = 0
+    diffuse_transmission_color_uv_set: int = 0
 
     def __post_init__(self):
         _validate_hex_rgb(self.color, "color")
@@ -440,6 +448,7 @@ class Material:
             (self.specular, "specular"),
             (self.iridescence, "iridescence"),
             (self.anisotropy, "anisotropy"),
+            (self.diffuse_transmission, "diffuse_transmission"),
         ):
             if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val) or not (0.0 <= float(val) <= 1.0):
                 raise ValueError(f"{label} must lie between 0 and 1")
@@ -452,6 +461,7 @@ class Material:
         object.__setattr__(self, "sheen_color", _validate_rgb_factor(self.sheen_color, "sheen_color", clamp_upper=True))
         object.__setattr__(self, "specular_color", _validate_rgb_factor(self.specular_color, "specular_color", clamp_upper=False))
         object.__setattr__(self, "attenuation_color", _validate_rgb_factor(self.attenuation_color, "attenuation_color", clamp_upper=True))
+        object.__setattr__(self, "diffuse_transmission_color", _validate_rgb_factor(self.diffuse_transmission_color, "diffuse_transmission_color", clamp_upper=True))
         if not isinstance(self.unlit, bool):
             raise ValueError("unlit must be a bool")
         for nonneg_val, nonneg_label in (
@@ -507,6 +517,8 @@ class Material:
             "iridescence_texture",
             "iridescence_thickness_texture",
             "anisotropy_texture",
+            "diffuse_transmission_texture",
+            "diffuse_transmission_color_texture",
         ):
             object.__setattr__(self, attr, _coerce_texture(getattr(self, attr), attr))
         if not isinstance(self.uv_transform, UVTransform):
@@ -529,6 +541,8 @@ class Material:
             "iridescence_uv_transform",
             "iridescence_thickness_uv_transform",
             "anisotropy_uv_transform",
+            "diffuse_transmission_uv_transform",
+            "diffuse_transmission_color_uv_transform",
         ):
             uv_val = getattr(self, uv_attr)
             if uv_val is not None and not isinstance(uv_val, UVTransform):
@@ -545,12 +559,14 @@ class Material:
             "transmission_uv_set",
             "sheen_color_uv_set",
             "sheen_roughness_uv_set",
-            "specular_uv_set",
             "specular_color_uv_set",
+            "specular_uv_set",
             "thickness_uv_set",
             "iridescence_uv_set",
             "iridescence_thickness_uv_set",
             "anisotropy_uv_set",
+            "diffuse_transmission_uv_set",
+            "diffuse_transmission_color_uv_set",
         ):
             object.__setattr__(self, set_attr, _validate_uv_set(getattr(self, set_attr), set_attr))
 
@@ -599,6 +615,8 @@ class Material:
             self.iridescence_uv_transform if self.iridescence_uv_transform is not None else default_uv,
             self.iridescence_thickness_uv_transform if self.iridescence_thickness_uv_transform is not None else default_uv,
             self.anisotropy_uv_transform if self.anisotropy_uv_transform is not None else default_uv,
+            self.diffuse_transmission_uv_transform if self.diffuse_transmission_uv_transform is not None else default_uv,
+            self.diffuse_transmission_color_uv_transform if self.diffuse_transmission_color_uv_transform is not None else default_uv,
         )
 
     def effective_uv_sets(self) -> tuple[int, ...]:
@@ -620,6 +638,8 @@ class Material:
             self.iridescence_uv_set,
             self.iridescence_thickness_uv_set,
             self.anisotropy_uv_set,
+            self.diffuse_transmission_uv_set,
+            self.diffuse_transmission_color_uv_set,
         )
 
     def linear_rgb(self):
