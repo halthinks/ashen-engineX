@@ -1,4 +1,4 @@
-# Added in 2026 by halthinks (ashen-engineX 0.2.7): hardened OBJ, STL, binary glTF 2.0 (GLB + TANGENT VEC4 + TEXCOORD_1 + KHR_texture_transform + KHR_materials_clearcoat + KHR_materials_emissive_strength + KHR_materials_ior + KHR_materials_transmission + KHR_materials_sheen + KHR_materials_specular + KHR_lights_punctual), and HDR (.hdr / .exr) loaders.
+# Added in 2026 by halthinks (ashen-engineX 0.2.8): hardened OBJ, STL, binary glTF 2.0 (GLB + TANGENT VEC4 + TEXCOORD_1 + KHR_texture_transform + KHR_materials_clearcoat + KHR_materials_emissive_strength + KHR_materials_ior + KHR_materials_transmission + KHR_materials_sheen + KHR_materials_specular + KHR_lights_punctual), and HDR (.hdr / .exr) loaders.
 """Native 3D mesh and HDR environment map loaders for Ashen Core (OBJ, STL, GLB, HDR, EXR)."""
 from __future__ import annotations
 
@@ -52,6 +52,7 @@ SUPPORTED_GLTF_EXTENSIONS = frozenset({
     "KHR_materials_iridescence",
     "KHR_materials_anisotropy",
     "KHR_materials_dispersion",
+    "KHR_materials_diffuse_transmission",
     "KHR_lights_punctual",
 })
 
@@ -1224,6 +1225,11 @@ def load_glb(
         aniso_uv = None
         aniso_tc = 0
         disp_val = 0.0
+        dt_val = 0.0
+        dt_col = (1.0, 1.0, 1.0)
+        dt_tex = dt_col_tex = None
+        dt_uv = dt_col_uv = None
+        dt_tc = dt_col_tc = 0
 
         if "extensions" in m:
             ext = m["extensions"]
@@ -1412,13 +1418,49 @@ def load_glb(
                     raise ValueError("GLB KHR_materials_dispersion.dispersion must be finite and nonnegative")
                 disp_val = float(raw_dp)
 
+            if "KHR_materials_diffuse_transmission" in ext:
+                dt = ext["KHR_materials_diffuse_transmission"]
+                if not isinstance(dt, dict):
+                    raise ValueError("GLB KHR_materials_diffuse_transmission must be an object")
+                raw_dtf = dt.get("diffuseTransmissionFactor", 0.0)
+                if (
+                    isinstance(raw_dtf, bool)
+                    or not isinstance(raw_dtf, (int, float))
+                    or not math.isfinite(float(raw_dtf))
+                    or not (0.0 <= float(raw_dtf) <= 1.0)
+                ):
+                    raise ValueError(
+                        "GLB KHR_materials_diffuse_transmission.diffuseTransmissionFactor must be finite and lie in [0, 1]"
+                    )
+                dt_val = float(raw_dtf)
+                raw_dtcf = dt.get("diffuseTransmissionColorFactor", [1.0, 1.0, 1.0])
+                if (
+                    not isinstance(raw_dtcf, (list, tuple))
+                    or len(raw_dtcf) != 3
+                    or any(
+                        isinstance(c, bool)
+                        or not isinstance(c, (int, float))
+                        or not math.isfinite(float(c))
+                        or not (0.0 <= float(c) <= 1.0)
+                        for c in raw_dtcf
+                    )
+                ):
+                    raise ValueError(
+                        "GLB KHR_materials_diffuse_transmission.diffuseTransmissionColorFactor must contain 3 finite numbers in [0, 1]"
+                    )
+                dt_col = (float(raw_dtcf[0]), float(raw_dtcf[1]), float(raw_dtcf[2]))
+                dt_tex, dt_uv, dt_tc = _texture_for(dt.get("diffuseTransmissionTexture"), "diffuseTransmissionTexture")
+                dt_col_tex, dt_col_uv, dt_col_tc = _texture_for(
+                    dt.get("diffuseTransmissionColorTexture"), "diffuseTransmissionColorTexture"
+                )
+
         explicit_uvs = [
             u
             for u in (
                 base_uv, mr_uv, norm_uv, em_uv, occ_uv,
                 cc_uv, cc_rough_uv, cc_norm_uv, trans_uv,
                 sheen_col_uv, sheen_rough_uv, spec_col_uv, spec_uv,
-                thick_uv, irid_uv, irid_thick_uv, aniso_uv,
+                thick_uv, irid_uv, irid_thick_uv, aniso_uv, dt_uv, dt_col_uv,
             )
             if u is not None
         ]
@@ -1507,6 +1549,14 @@ def load_glb(
             anisotropy_uv_transform=aniso_uv if aniso_tex is not None else None,
             anisotropy_uv_set=aniso_tc if aniso_tex is not None else 0,
             dispersion=disp_val,
+            diffuse_transmission=dt_val,
+            diffuse_transmission_color=dt_col,
+            diffuse_transmission_texture=dt_tex,
+            diffuse_transmission_color_texture=dt_col_tex,
+            diffuse_transmission_uv_transform=dt_uv if dt_tex is not None else None,
+            diffuse_transmission_color_uv_transform=dt_col_uv if dt_col_tex is not None else None,
+            diffuse_transmission_uv_set=dt_tc if dt_tex is not None else 0,
+            diffuse_transmission_color_uv_set=dt_col_tc if dt_col_tex is not None else 0,
         )
         decoded_materials[idx] = built
         return built
