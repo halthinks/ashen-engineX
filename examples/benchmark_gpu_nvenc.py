@@ -5,7 +5,7 @@ Benchmarks:
   1) Pure GPU / EGL / CGL PBR rasterization (`raw_pbr_raster`, isolating fragment + shadow + reflection throughput
      in FPS, ms/frame, and MP/s without video-encoder overhead),
   2) `ashen_core.Renderer` + `render_video()` zero-PNG streaming on either the classic textured chronometer GLB
-     or the full 14-extension v0.2.8 subsurface/anisotropy/dispersion/volume studio scene (`--scene full14`), and
+     or the full 14-extension v0.2.9 subsurface/anisotropy/dispersion/volume studio scene (`--scene full14`), and
   3) `examples/nvenc_8k_stream.py` GPU-instanced HDR corridor streaming
 across 1080p (1920x1080), 4K UHD (3840x2160), and 8K UHD (7680x4320), probing live NVENC hardware device capability
 and verifying BT.709 / hvc1 / 10-bit yuv422p10le ProRes 422 stream tags.
@@ -31,6 +31,7 @@ if str(REPO_ROOT / "examples") not in sys.path:
 
 from ashen_core import Camera, Renderer, render_video  # noqa: E402
 from diffuse_transmission_4k_prores import _write_diffuse_transmission_glb, build_showcase_scene  # noqa: E402
+from emissive_strength_hdr_bloom_4k_prores import _write_emissive_bloom_glb, build_bloom_showcase_scene  # noqa: E402
 from glb_prores_studio import build_scene_from_glb, write_demo_textured_glb  # noqa: E402
 
 RESOLUTIONS = {
@@ -51,7 +52,7 @@ def _probe_stream(ffmpeg_exe: str, path: Path) -> str:
 
 
 def _probe_working_encoders(ffmpeg_exe: str) -> tuple[set[str], dict[str, bool]]:
-    """Probe both compiled FFmpeg encoders and live hardware NVENC device usability."""
+    """Probe compiled FFmpeg encoders and live hardware NVENC / Apple VideoToolbox usability."""
     out = subprocess.run(
         [ffmpeg_exe, "-hide_banner", "-encoders"],
         stdout=subprocess.PIPE,
@@ -59,29 +60,33 @@ def _probe_working_encoders(ffmpeg_exe: str) -> tuple[set[str], dict[str, bool]]
         text=True,
         check=False,
     ).stdout
+    hw_candidates = (
+        "h264_nvenc", "hevc_nvenc", "av1_nvenc",
+        "h264_videotoolbox", "hevc_videotoolbox", "prores_videotoolbox",
+    )
     compiled = {
-        enc for enc in ("hevc_nvenc", "h264_nvenc", "av1_nvenc", "libx265", "libx264", "prores_ks")
+        enc for enc in (*hw_candidates, "libx265", "libx264", "prores_ks")
         if enc in out
     }
-    nvenc_live: dict[str, bool] = {}
-    for nv_enc in ("h264_nvenc", "hevc_nvenc", "av1_nvenc"):
-        if nv_enc not in compiled:
-            nvenc_live[nv_enc] = False
+    hw_live: dict[str, bool] = {}
+    for hw_enc in hw_candidates:
+        if hw_enc not in compiled:
+            hw_live[hw_enc] = False
             continue
         res = subprocess.run(
             [
                 ffmpeg_exe, "-hide_banner", "-loglevel", "error",
                 "-f", "lavfi", "-i", "color=c=black:s=256x256:d=0.1:r=10",
-                "-frames:v", "1", "-c:v", nv_enc, "-f", "null", "-",
+                "-frames:v", "1", "-c:v", hw_enc, "-f", "null", "-",
             ],
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
             check=False,
         )
-        nvenc_live[nv_enc] = (res.returncode == 0)
-    active = {enc for enc in compiled if not enc.endswith("_nvenc")} | {k for k, ok in nvenc_live.items() if ok}
-    return active, nvenc_live
+        hw_live[hw_enc] = (res.returncode == 0)
+    active = {enc for enc in compiled if enc not in hw_candidates} | {k for k, ok in hw_live.items() if ok}
+    return active, hw_live
 
 
 def _format_markdown_report(payload: dict) -> str:
@@ -110,7 +115,7 @@ def _format_markdown_report(payload: dict) -> str:
 def main() -> None:
     ap = argparse.ArgumentParser(description="Benchmark OpenGL 3.3/4.1 raw PBR raster + zero-PNG 1080p/4K/8K NVENC & ProRes 422")
     ap.add_argument("--resolutions", nargs="+", default=["1080p", "4k", "8k"], choices=tuple(RESOLUTIONS))
-    ap.add_argument("--scene", default="full14", choices=("chronometer", "full14"), help="PBR GLB workload profile")
+    ap.add_argument("--scene", default="full14", choices=("chronometer", "full14", "full14_bloom"), help="PBR GLB workload profile")
     ap.add_argument("--frames", type=int, default=48, help="Frames per 1080p/4K run (8K uses max(24, frames // 2) unless --frames-8k is set)")
     ap.add_argument("--frames-8k", type=int, default=None, help="Explicit frame count for 8K UHD runs")
     ap.add_argument("--fps", type=int, default=24)
@@ -130,16 +135,24 @@ def main() -> None:
     encoders, nvenc_hw = _probe_working_encoders(ffmpeg_exe)
     has_hevc_nvenc = "hevc_nvenc" in encoders
     has_h264_nvenc = "h264_nvenc" in encoders
+    has_hevc_vt = "hevc_videotoolbox" in encoders
+    has_h264_vt = "h264_videotoolbox" in encoders
+    has_prores_vt = "prores_videotoolbox" in encoders
     has_prores = "prores_ks" in encoders
 
     results = []
     with tempfile.TemporaryDirectory(prefix="ashen_gpu_bench_") as tmp_str:
         tmp = Path(tmp_str)
-        if args.scene == "full14":
+        if args.scene in ("full14", "full14_bloom"):
             glb_path = tmp / "bench_full14.glb"
             _write_diffuse_transmission_glb(glb_path)
             scene = build_showcase_scene(glb_path)
             workload_name = "ashen_core_14ext_pbr_glb"
+        elif args.scene == "full14_bloom":
+            glb_path = tmp / "bench_full14_bloom.glb"
+            _write_emissive_bloom_glb(glb_path)
+            scene = build_bloom_showcase_scene(glb_path)
+            workload_name = "ashen_core_14ext_hdr_bloom_glb"
         else:
             glb_path = write_demo_textured_glb(tmp / "bench_chronometer.glb")
             scene, _ = build_scene_from_glb(glb_path)
@@ -160,15 +173,22 @@ def main() -> None:
             suite_codecs = []
             if has_hevc_nvenc:
                 suite_codecs.append("hevc_nvenc")
+            elif has_hevc_vt:
+                suite_codecs.append("hevc_videotoolbox")
             elif "libx265" in encoders:
                 suite_codecs.append("hevc")
             if res_key != "8k":
                 if has_h264_nvenc:
                     suite_codecs.append("h264_nvenc")
+                elif has_h264_vt:
+                    suite_codecs.append("h264_videotoolbox")
                 elif "libx264" in encoders:
                     suite_codecs.append("h264")
-            if has_prores and res_key in ("1080p", "4k"):
-                suite_codecs.append("prores")
+            if res_key in ("1080p", "4k"):
+                if has_prores_vt:
+                    suite_codecs.append("prores_videotoolbox")
+                elif has_prores:
+                    suite_codecs.append("prores")
 
             with Renderer(w, h, shadow_size=args.shadow_size, samples=args.samples) as renderer:
                 def frame_fn(t: float):
@@ -217,7 +237,7 @@ def main() -> None:
 
                 # Stage B: Zero-PNG direct video streaming across codecs
                 for codec in suite_codecs:
-                    ext = ".mov" if codec == "prores" else ".mp4"
+                    ext = ".mov" if codec in ("prores", "prores_videotoolbox") else ".mp4"
                     out_file = tmp / f"pbr_glb_{res_key}_{codec}{ext}"
                     t0 = time.perf_counter()
                     render_video(
@@ -240,7 +260,7 @@ def main() -> None:
                     mbps = (size_bytes * 8.0) / (duration * 1e6)
                     probe_txt = _probe_stream(ffmpeg_exe, out_file).lower()
                     bt709_ok = "bt709" in probe_txt
-                    tag_ok = ("yuv422p10le" in probe_txt) if codec == "prores" else (("hvc1" in probe_txt) if "hevc" in codec else True)
+                    tag_ok = ("yuv422p10le" in probe_txt) if codec in ("prores", "prores_videotoolbox") else (("hvc1" in probe_txt) if "hevc" in codec else True)
                     row = {
                         "workload": workload_name,
                         "resolution": f"{w}x{h}",
@@ -264,7 +284,7 @@ def main() -> None:
                     out_file.unlink(missing_ok=True)
 
             if not args.skip_corridor and res_key in ("4k", "8k"):
-                stream_codec = "hevc_nvenc" if has_hevc_nvenc else ("libx265" if "libx265" in encoders else "libx264")
+                stream_codec = "hevc_nvenc" if has_hevc_nvenc else ("hevc_videotoolbox" if has_hevc_vt else ("libx265" if "libx265" in encoders else "libx264"))
                 if res_key == "8k" and stream_codec == "libx264":
                     continue
                 out_corridor = tmp / f"corridor_{res_key}_{stream_codec}.mp4"

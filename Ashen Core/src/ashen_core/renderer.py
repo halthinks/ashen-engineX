@@ -1,4 +1,4 @@
-# Modified in 2026 by halthinks (ashen-engineX 0.2.8) from Ashen Core 0.1.0rc6:
+# Modified in 2026 by halthinks (ashen-engineX 0.2.9) from Ashen Core 0.1.0rc6:
 # added headless Linux EGL/X11/OSMesa context selection, device_index, VEC4 tangent attributes, KHR_materials_ior/transmission opaque-grab refraction, KHR_materials_sheen/specular 16-sampler RGBA packing, PBR/texture/UVTransform/EnvironmentMap/PunctualLight bindings, and matrix/lifecycle hardening.
 """Offscreen OpenGL pipeline. All targets belong to one Renderer."""
 from contextlib import ExitStack
@@ -390,6 +390,7 @@ class Renderer:
         if not all(_is_strict_pos_int(x) for x in (width, height, shadow_size)) or isinstance(samples, bool) or samples not in (1, 2, 4):
             raise ValueError("positive integer dimensions and samples of 1, 2 or 4 required")
         self.width, self.height = width, height
+        self.samples = samples
         self._resources = ExitStack()
         self.backend = None
         self._closed = False
@@ -398,6 +399,12 @@ class Renderer:
         self.mirror_target = None
         self.grab_texture = None
         self.grab_target = None
+        self.hdr_grab_texture = None
+        self.hdr_grab_target = None
+        self.hdr_resolved_tex = None
+        self.hdr_resolved = None
+        self.hdr_target = None
+        self.bloom_mips = None
         try:
             ctx, used_backend = _create_context(require=330, backend=backend, device_index=device_index)
             self.ctx = self._keep(ctx)
@@ -412,7 +419,14 @@ class Renderer:
                                               fragment_shader=shaders.joinpath(stem + '.frag').read_text()))
 
             self.surface, self.depth, self.sky = program('surface'), program('depth'), program('sky')
+            sky_vert_src = shaders.joinpath('sky.vert').read_text()
+            self.bloom_down = self._keep(ctx.program(vertex_shader=sky_vert_src, fragment_shader=shaders.joinpath('bloom_down.frag').read_text()))
+            self.bloom_up = self._keep(ctx.program(vertex_shader=sky_vert_src, fragment_shader=shaders.joinpath('bloom_up.frag').read_text()))
+            self.bloom_composite = self._keep(ctx.program(vertex_shader=sky_vert_src, fragment_shader=shaders.joinpath('bloom_composite.frag').read_text()))
             self.background = self._keep(ctx.vertex_array(self.sky, []))
+            self.bloom_down_vao = self._keep(ctx.vertex_array(self.bloom_down, []))
+            self.bloom_up_vao = self._keep(ctx.vertex_array(self.bloom_up, []))
+            self.bloom_composite_vao = self._keep(ctx.vertex_array(self.bloom_composite, []))
             self.shadow = self._keep(ctx.depth_texture((shadow_size, shadow_size)))
             self.shadow.compare_func = ''
             self.shadow.filter = gl.NEAREST, gl.NEAREST
@@ -433,11 +447,61 @@ class Renderer:
         self._resources.callback(resource.release)
         return resource
 
+    def _ensure_hdr_bloom_targets(self):
+        if self.hdr_target is not None:
+            return
+        ctx = self.ctx
+        created = []
+        try:
+            hdr_tex = ctx.texture((self.width, self.height), 4, dtype="f2")
+            created.append(hdr_tex)
+            hdr_tex.filter = (gl.LINEAR, gl.LINEAR)
+            hdr_tex.repeat_x = hdr_tex.repeat_y = False
+            if self.samples == 1:
+                hdr_depth = ctx.depth_renderbuffer((self.width, self.height))
+                created.append(hdr_depth)
+                hdr_fbo = ctx.framebuffer([hdr_tex], hdr_depth)
+                created.append(hdr_fbo)
+                msaa_fbo = hdr_fbo
+            else:
+                hdr_fbo = ctx.framebuffer([hdr_tex])
+                created.append(hdr_fbo)
+                msaa_col = ctx.renderbuffer((self.width, self.height), 4, samples=self.samples, dtype="f2")
+                created.append(msaa_col)
+                msaa_dep = ctx.depth_renderbuffer((self.width, self.height), samples=self.samples)
+                created.append(msaa_dep)
+                msaa_fbo = ctx.framebuffer([msaa_col], msaa_dep)
+                created.append(msaa_fbo)
+            mips = []
+            for level in range(5):
+                mw = max(1, self.width >> (level + 1))
+                mh = max(1, self.height >> (level + 1))
+                mtex = ctx.texture((mw, mh), 4, dtype="f2")
+                created.append(mtex)
+                mtex.filter = (gl.LINEAR, gl.LINEAR)
+                mtex.repeat_x = mtex.repeat_y = False
+                mfbo = ctx.framebuffer([mtex])
+                created.append(mfbo)
+                mips.append((mw, mh, mtex, mfbo))
+        except BaseException:
+            for obj in reversed(created):
+                obj.release()
+            raise
+        for obj in created:
+            self._keep(obj)
+        self.hdr_resolved_tex = hdr_tex
+        self.hdr_resolved = hdr_fbo
+        self.hdr_target = msaa_fbo
+        self.bloom_mips = mips
+
     def close(self):
         self._closed = True
         self._resources.close()
         self.mirror_target = self.mirror_texture = self.mirror_depth = None
         self.grab_target = self.grab_texture = None
+        self.hdr_grab_target = self.hdr_grab_texture = None
+        self.hdr_resolved_tex = self.hdr_resolved = self.hdr_target = None
+        self.bloom_mips = None
 
     def __enter__(self):
         return self
@@ -463,6 +527,16 @@ class Renderer:
             raise ValueError("scene.env_rotation must be finite")
         if not isinstance(scene.env_background, bool):
             raise ValueError("scene.env_background must be a bool")
+        for bval, blabel in (
+            (scene.bloom_strength, "bloom_strength"),
+            (scene.bloom_threshold, "bloom_threshold"),
+            (scene.bloom_knee, "bloom_knee"),
+        ):
+            if isinstance(bval, bool) or not isinstance(bval, (int, float)) or not math.isfinite(float(bval)) or float(bval) < 0.0:
+                raise ValueError(f"scene.{blabel} must be finite and nonnegative")
+        if isinstance(scene.bloom_radius, bool) or not isinstance(scene.bloom_radius, (int, float)) or not math.isfinite(float(scene.bloom_radius)) or not (0.0 <= float(scene.bloom_radius) <= 1.5):
+            raise ValueError("scene.bloom_radius must be finite and lie in [0.0, 1.5]")
+        use_hdr_bloom = float(scene.bloom_strength) > 0.0
         if isinstance(scene.lights, (str, bytes)) or not hasattr(scene.lights, "__iter__"):
             raise TypeError("scene.lights must be a sequence of PunctualLight instances")
         punctual_lights = list(scene.lights)
@@ -956,7 +1030,7 @@ class Renderer:
                 if "uv_set" in program:
                     program["uv_set"].value = uv_sets
 
-            def draw_view(target, matrix, eye, mirrored):
+            def draw_view(target, matrix, eye, mirrored, hdr_linear=False):
                 if not np.isfinite(matrix).all():
                     raise ValueError("camera matrix must be finite")
                 try:
@@ -980,6 +1054,7 @@ class Renderer:
                     ("env_rot_rad", env_rot_rad),
                     ("exposure", float(scene.exposure)),
                     ("pbr_enabled", bool(scene.pbr)),
+                    ("hdr_linear_output", bool(hdr_linear)),
                 ):
                     if name in self.sky:
                         self.sky[name].value = value
@@ -989,6 +1064,8 @@ class Renderer:
                     _matrix(program, "camera_matrix", matrix)
                     program["eye"].value = tuple(eye)
                     program["mirror_pass"].value = mirrored
+                    if "hdr_linear_output" in program:
+                        program["hdr_linear_output"].value = bool(hdr_linear)
                     if "has_scene_grab" in program:
                         program["has_scene_grab"].value = 0
                     for vao, raw_vertices, *state in opaque_calls:
@@ -1005,29 +1082,46 @@ class Renderer:
                             vao.render()
                     if prepared_blends:
                         if any_transmissive_blend and not mirrored:
-                            if self.grab_target is None:
-                                gtex = ctx.texture((self.width, self.height), 4)
-                                gfbo = None
-                                try:
-                                    gtex.repeat_x = gtex.repeat_y = False
-                                    gfbo = ctx.framebuffer([gtex])
-                                except BaseException:
-                                    if gfbo is not None:
-                                        gfbo.release()
-                                    gtex.release()
-                                    raise
-                                self.grab_texture = self._keep(gtex)
-                                self.grab_target = self._keep(gfbo)
-                            ctx.copy_framebuffer(self.grab_target, target)
+                            if hdr_linear:
+                                if self.hdr_grab_target is None:
+                                    gtex = ctx.texture((self.width, self.height), 4, dtype="f2")
+                                    gfbo = None
+                                    try:
+                                        gtex.repeat_x = gtex.repeat_y = False
+                                        gfbo = ctx.framebuffer([gtex])
+                                    except BaseException:
+                                        if gfbo is not None:
+                                            gfbo.release()
+                                        gtex.release()
+                                        raise
+                                    self.hdr_grab_texture = self._keep(gtex)
+                                    self.hdr_grab_target = self._keep(gfbo)
+                                active_grab_tex, active_grab_fbo = self.hdr_grab_texture, self.hdr_grab_target
+                            else:
+                                if self.grab_target is None:
+                                    gtex = ctx.texture((self.width, self.height), 4)
+                                    gfbo = None
+                                    try:
+                                        gtex.repeat_x = gtex.repeat_y = False
+                                        gfbo = ctx.framebuffer([gtex])
+                                    except BaseException:
+                                        if gfbo is not None:
+                                            gfbo.release()
+                                        gtex.release()
+                                        raise
+                                    self.grab_texture = self._keep(gtex)
+                                    self.grab_target = self._keep(gfbo)
+                                active_grab_tex, active_grab_fbo = self.grab_texture, self.grab_target
+                            ctx.copy_framebuffer(active_grab_fbo, target)
                             target.use()
                             if self.width > 1 or self.height > 1:
-                                self.grab_texture.build_mipmaps()
-                                self.grab_texture.filter = (gl.LINEAR_MIPMAP_LINEAR, gl.LINEAR)
+                                active_grab_tex.build_mipmaps()
+                                active_grab_tex.filter = (gl.LINEAR_MIPMAP_LINEAR, gl.LINEAR)
                                 grab_mip = float(int(math.floor(math.log2(max(self.width, self.height)))))
                             else:
-                                self.grab_texture.filter = (gl.LINEAR, gl.LINEAR)
+                                active_grab_tex.filter = (gl.LINEAR, gl.LINEAR)
                                 grab_mip = 0.0
-                            self.grab_texture.use(13)
+                            active_grab_tex.use(13)
                             if "has_scene_grab" in program:
                                 program["has_scene_grab"].value = 1
                             if "grab_max_mip" in program:
@@ -1094,10 +1188,57 @@ class Renderer:
                 mirror[2, 3] = 2 * plane
                 reflected_eye = np.array(camera.eye, dtype=float)
                 reflected_eye[2] = 2 * plane - reflected_eye[2]
-                draw_view(self.mirror_target, vp @ mirror, reflected_eye, True)
+                draw_view(self.mirror_target, vp @ mirror, reflected_eye, True, False)
                 self.mirror_texture.use(1)
-            draw_view(self.target, vp, camera.eye, False)
-            if self.target is not self.resolved:
-                ctx.copy_framebuffer(self.resolved, self.target)
+            if not use_hdr_bloom:
+                draw_view(self.target, vp, camera.eye, False, False)
+                if self.target is not self.resolved:
+                    ctx.copy_framebuffer(self.resolved, self.target)
+            else:
+                self._ensure_hdr_bloom_targets()
+                draw_view(self.hdr_target, vp, camera.eye, False, True)
+                if self.hdr_target is not self.hdr_resolved:
+                    ctx.copy_framebuffer(self.hdr_resolved, self.hdr_target)
+                ctx.disable(gl.DEPTH_TEST)
+                ctx.disable(gl.BLEND)
+                src_tex = self.hdr_resolved_tex
+                src_w, src_h = self.width, self.height
+                for idx, (mw, mh, mtex, mfbo) in enumerate(self.bloom_mips):
+                    mfbo.use()
+                    ctx.viewport = (0, 0, mw, mh)
+                    src_tex.use(0)
+                    self.bloom_down["src_map"].value = 0
+                    self.bloom_down["src_texel"].value = (1.0 / max(src_w, 1), 1.0 / max(src_h, 1))
+                    self.bloom_down["first_pass"].value = 1 if idx == 0 else 0
+                    self.bloom_down["bloom_threshold"].value = float(scene.bloom_threshold)
+                    self.bloom_down["bloom_knee"].value = float(scene.bloom_knee)
+                    self.bloom_down_vao.render(vertices=3)
+                    src_tex, src_w, src_h = mtex, mw, mh
+                ctx.enable(gl.BLEND)
+                ctx.blend_func = (gl.ONE, gl.ONE)
+                radius = float(scene.bloom_radius)
+                try:
+                    for idx in range(len(self.bloom_mips) - 1, 0, -1):
+                        sw, sh, stex, _ = self.bloom_mips[idx]
+                        dw, dh, _, dfbo = self.bloom_mips[idx - 1]
+                        dfbo.use()
+                        ctx.viewport = (0, 0, dw, dh)
+                        stex.use(0)
+                        self.bloom_up["src_map"].value = 0
+                        self.bloom_up["tent_step"].value = (radius / max(sw, 1), radius / max(sh, 1))
+                        self.bloom_up_vao.render(vertices=3)
+                finally:
+                    ctx.disable(gl.BLEND)
+                    ctx.blend_func = (gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA)
+                self.resolved.use()
+                ctx.viewport = (0, 0, self.width, self.height)
+                self.hdr_resolved_tex.use(0)
+                self.bloom_mips[0][2].use(1)
+                self.bloom_composite["hdr_scene_map"].value = 0
+                self.bloom_composite["bloom_map"].value = 1
+                self.bloom_composite["bloom_strength"].value = float(scene.bloom_strength)
+                self.bloom_composite["pbr_enabled"].value = bool(scene.pbr)
+                self.bloom_composite_vao.render(vertices=3)
+                self.fallback_texture.use(1)
             rgb = self.resolved.read(components=3, alignment=1)
             return np.frombuffer(rgb, dtype='u1').reshape(self.height, self.width, 3)[::-1].copy()

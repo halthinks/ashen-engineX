@@ -1,5 +1,17 @@
 # Changelog
 
+## v0.2.9 (2026-12-26)
+
+Universal cross-platform Apple Silicon / Intel macOS (`darwin` `CGL` OpenGL 4.1 Core, CPython `3.10`–`3.15+`), headless Linux (`EGL` / `X11` / `OSMesa`), and Windows (`WGL`) release of **Ashen Engine X** (`ashen-core 0.2.9`), adding an **`RGBA16F` Linear HDR Framebuffer & 5-Mip Jimenez Dual-Filter HDR Bloom Pipeline** for Khronos glTF 2.0 `KHR_materials_emissive_strength` (`> 1.0` linear HDR emitters and refractive glass bloom) strictly within OpenGL 3.3/4.1 Core's **16-sampler (`0..15`, `GL_MAX_TEXTURE_IMAGE_UNITS == 16`)** fragment shader budget, exact IEEE-754 linear `emissiveFactor` color preservation, native macOS Apple Silicon **VideoToolbox** hardware encoders (`h264_videotoolbox`, `hevc_videotoolbox`, `prores_videotoolbox`), and the 4K ProRes 422 HDR Bloom Observatory showcase (`examples/emissive_strength_hdr_bloom_4k_prores.py`).
+
+- **`RGBA16F` Linear HDR Scene & 5-Mip Jimenez HDR Bloom (`Scene.bloom_*`, `shaders/bloom_*.frag`)**:
+  - Adds fail-closed `Scene(bloom_strength=0.0, bloom_threshold=1.0, bloom_knee=0.5, bloom_radius=0.85)` controls; `bloom_strength == 0.0` retains the zero-overhead direct path while `bloom_strength > 0.0` renders into a cached half-float `RGBA16F` framebuffer (with MSAA `1`/`2`/`4` resolve and `RGBA16F` `scene_grab_map` capture so `KHR_materials_emissive_strength` emitters also bloom physically when viewed through `KHR_materials_transmission` / `KHR_materials_dispersion` glass).
+  - Implements a 13-tap Jimenez dual-filter downsample with normalized Karis firefly suppression and quadratic soft-threshold knee (`shaders/bloom_down.frag`), 9-tap `3x3` isotropic tent-filter progressive upsample (`shaders/bloom_up.frag`), and pre-ACES linear HDR composite (`shaders/bloom_composite.frag`) adding zero samplers to `surface.frag` (`16/16`).
+- **Exact Khronos glTF 2.0 `KHR_materials_emissive_strength` Linear Color Conformance (`Material.emissive_color`, `load_glb`)**:
+  - Preserves exact IEEE-754 normalized linear `emissiveFactor` ratios via `Material.emissive_color` (eliminating 8-bit hex quantization and double-gamma distortion while keeping `Material.emissive` in true IEC 61966-2-1 sRGB hex) and enforces strict `[0.0, 1.0]` validation on 3-channel `emissiveFactor`.
+- **Apple Silicon `VideoToolbox` Hardware Video Streaming (`output.py`, `cli.py`, `examples/benchmark_gpu_nvenc.py`)**:
+  - Adds zero-PNG `h264_videotoolbox`, `hevc_videotoolbox` (`hvc1`), and 10-bit `prores_videotoolbox` (`yuv422p10le`, `apl0`) support across `render_video()`, `encode_mp4()`, `ashen stream`/`encode`/`sequence`, `examples/nvenc_8k_stream.py`, and live hardware encoder probing + `--scene full14_bloom` in `examples/benchmark_gpu_nvenc.py`.
+
 ## v0.2.8 (2026-12-25)
 
 Universal cross-platform Apple Silicon / Intel macOS (`darwin` `CGL` OpenGL 4.1 Core, CPython `3.10`–`3.15+`), headless Linux (`EGL` / `X11` / `OSMesa`), and Windows (`WGL`) release of **Ashen Engine X** (`ashen-core 0.2.8`), adding Khronos glTF 2.0 `KHR_materials_diffuse_transmission` translucent subsurface scattering across all **14 glTF 2.0 extensions** while preserving the strict **16-sampler (`0..15`, `GL_MAX_TEXTURE_IMAGE_UNITS == 16`)** OpenGL Core hardware ceiling, plus the 4K ProRes 422 Subsurface Jade, Botanical Shoji & Beeswax showcase (`examples/diffuse_transmission_4k_prores.py`) and upgraded raw-raster + NVENC/ProRes GPU benchmark suite (`examples/benchmark_gpu_nvenc.py`).

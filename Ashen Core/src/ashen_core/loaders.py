@@ -1,4 +1,4 @@
-# Added in 2026 by halthinks (ashen-engineX 0.2.8): hardened OBJ, STL, binary glTF 2.0 (GLB + TANGENT VEC4 + TEXCOORD_1 + KHR_texture_transform + KHR_materials_clearcoat + KHR_materials_emissive_strength + KHR_materials_ior + KHR_materials_transmission + KHR_materials_sheen + KHR_materials_specular + KHR_lights_punctual), and HDR (.hdr / .exr) loaders.
+# Added in 2026 by halthinks (ashen-engineX 0.2.9): hardened OBJ, STL, binary glTF 2.0 (GLB + TANGENT VEC4 + TEXCOORD_1 + KHR_texture_transform + KHR_materials_clearcoat + KHR_materials_emissive_strength + KHR_materials_ior + KHR_materials_transmission + KHR_materials_sheen + KHR_materials_specular + KHR_lights_punctual), and HDR (.hdr / .exr) loaders.
 """Native 3D mesh and HDR environment map loaders for Ashen Core (OBJ, STL, GLB, HDR, EXR)."""
 from __future__ import annotations
 
@@ -91,6 +91,20 @@ def _rgb_float_to_hex(rgb) -> str:
         if not math.isfinite(fc):
             raise ValueError("Material color channel must be finite")
         vals.append(int(round(max(0.0, min(1.0, fc)) * 255.0)))
+    return f"#{vals[0]:02x}{vals[1]:02x}{vals[2]:02x}"
+
+
+def _linear_rgb_to_hex(rgb) -> str:
+    if len(rgb) < 3:
+        raise ValueError("RGB sequence must have at least 3 channels")
+    vals = []
+    for c in rgb[:3]:
+        fc = float(c)
+        if not math.isfinite(fc):
+            raise ValueError("Material color channel must be finite")
+        cl = max(0.0, min(1.0, fc))
+        srgb = 12.92 * cl if cl <= 0.0031308 else (1.055 * (cl ** (1.0 / 2.4)) - 0.055)
+        vals.append(int(round(max(0.0, min(1.0, srgb)) * 255.0)))
     return f"#{vals[0]:02x}{vals[1]:02x}{vals[2]:02x}"
 
 
@@ -1175,13 +1189,24 @@ def load_glb(
         metallic = float(raw_metal)
         roughness = float(raw_rough)
         emissive = m.get("emissiveFactor", [0.0, 0.0, 0.0])
-        if not isinstance(emissive, (list, tuple)) or len(emissive) < 3 or any(isinstance(c, bool) or not isinstance(c, (int, float)) or not math.isfinite(float(c)) for c in emissive[:3]):
-            raise ValueError("emissiveFactor must contain 3 finite numbers")
+        if (
+            not isinstance(emissive, (list, tuple))
+            or len(emissive) != 3
+            or any(
+                isinstance(c, bool)
+                or not isinstance(c, (int, float))
+                or not math.isfinite(float(c))
+                or not (0.0 <= float(c) <= 1.0)
+                for c in emissive
+            )
+        ):
+            raise ValueError("emissiveFactor must contain 3 finite numbers in [0, 1]")
         if not (math.isfinite(metallic) and math.isfinite(roughness)):
             raise ValueError("metallicFactor and roughnessFactor must be finite")
-        em_vals = [max(0.0, float(c)) for c in emissive[:3]]
+        em_vals = [float(c) for c in emissive]
         em_max = max(em_vals)
-        em_hex = _rgb_float_to_hex([c / em_max for c in em_vals]) if em_max > 1e-4 else "#000000"
+        em_norm = (em_vals[0] / em_max, em_vals[1] / em_max, em_vals[2] / em_max) if em_max > 1e-7 else None
+        em_hex = _linear_rgb_to_hex(em_norm) if em_norm is not None else "#000000"
 
         coat = 0.0
         coat_rough = 0.08
@@ -1473,6 +1498,7 @@ def load_glb(
             clearcoat=coat,
             clearcoat_roughness=coat_rough,
             emissive=em_hex,
+            emissive_color=em_norm,
             emissive_strength=em_max * em_strength_mult,
             base_texture=base_tex,
             metallic_roughness_texture=mr_tex,

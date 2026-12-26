@@ -17,7 +17,7 @@ from .examples import SCENES
 
 _SOFTWARE_RENDERERS = ("llvmpipe", "softpipe", "swrast", "lavapipe", "swiftshader")
 _NVIDIA_EGL_VENDOR_JSON = "/usr/share/glvnd/egl_vendor.d/10_nvidia.json"
-_CLI_CODECS = ("h264", "h264_nvenc", "hevc", "hevc_nvenc", "prores")
+_CLI_CODECS = ("h264", "h264_nvenc", "h264_videotoolbox", "hevc", "hevc_nvenc", "hevc_videotoolbox", "prores", "prores_videotoolbox")
 _CLI_PRESETS = (
     "ultrafast", "superfast", "veryfast", "faster", "fast",
     "medium", "slow", "slower", "veryslow", "placebo",
@@ -159,7 +159,7 @@ def main(argv=None):
                     raise ValueError("sequence requires --output directory unless --no-pngs is set with --mp4")
             wants_video = args.command == "stream" or args.mp4 is not None
             if wants_video:
-                if args.codec == "prores":
+                if args.codec in ("prores", "prores_videotoolbox"):
                     if args.width <= 0 or args.height <= 0 or (args.width % 2) != 0:
                         raise ValueError(f"{args.command} --codec prores requires positive even --width and positive --height")
                 elif args.width <= 0 or args.height <= 0 or (args.width % 2) != 0 or (args.height % 2) != 0:

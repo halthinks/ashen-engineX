@@ -1,4 +1,4 @@
-# Modified in 2026 by halthinks (ashen-engineX 0.2.0) from Ashen Core 0.1.0rc6:
+# Modified in 2026 by halthinks (ashen-engineX 0.2.9) from Ashen Core 0.1.0rc6:
 # added BT.709/FFmpeg-8 encode_mp4() & zero-PNG render_video() H.264/HEVC/ProRes-422 encoders, temporal motion blur, and strict validation.
 from pathlib import Path
 import math
@@ -38,13 +38,16 @@ _CODEC_ALIASES = {
     "h264": "h264",
     "libx264": "h264",
     "h264_nvenc": "h264_nvenc",
+    "h264_videotoolbox": "h264_videotoolbox",
     "hevc": "hevc",
     "h265": "hevc",
     "libx265": "hevc",
     "hevc_nvenc": "hevc_nvenc",
+    "hevc_videotoolbox": "hevc_videotoolbox",
     "prores": "prores",
     "prores_ks": "prores",
     "prores422": "prores",
+    "prores_videotoolbox": "prores_videotoolbox",
 }
 
 
@@ -108,7 +111,7 @@ def _resolve_codec_and_preset(codec, crf, preset):
 
 
 def _validate_dimensions_for_codec(w: int, h: int, canonical_codec: str) -> None:
-    if canonical_codec == "prores":
+    if canonical_codec in ("prores", "prores_videotoolbox"):
         if not _is_strict_int(w) or not _is_strict_int(h) or w <= 0 or h <= 0 or (w % 2) != 0:
             raise ValueError(f"frame width must be positive and even for ProRes 422 yuv422p10le (got {w}x{h})")
     else:
@@ -146,6 +149,44 @@ def _codec_output_args(canonical_codec: str, resolved_preset: str, crf: int, des
             "-vendor", "apl0",
             *color_tags,
             "-f", "mov",
+            str(dest_abs),
+        ]
+    if canonical_codec == "prores_videotoolbox":
+        return [
+            "-an",
+            "-vf", BT709_PRORES_VF,
+            "-c:v", "prores_videotoolbox",
+            "-profile:v", "2",
+            "-allow_sw", "1",
+            "-vendor", "apl0",
+            *color_tags,
+            "-f", "mov",
+            str(dest_abs),
+        ]
+    if canonical_codec == "hevc_videotoolbox":
+        vt_q = max(1, min(100, int(round(100.0 - crf * 1.6))))
+        return [
+            "-an",
+            "-vf", BT709_VF,
+            "-c:v", "hevc_videotoolbox",
+            "-allow_sw", "1",
+            "-q:v", str(vt_q),
+            "-tag:v", "hvc1",
+            *color_tags,
+            "-movflags", "+faststart",
+            str(dest_abs),
+        ]
+    if canonical_codec == "h264_videotoolbox":
+        vt_q = max(1, min(100, int(round(100.0 - crf * 1.6))))
+        return [
+            "-an",
+            "-vf", BT709_VF,
+            "-c:v", "h264_videotoolbox",
+            "-profile:v", "high",
+            "-allow_sw", "1",
+            "-q:v", str(vt_q),
+            *color_tags,
+            "-movflags", "+faststart",
             str(dest_abs),
         ]
     if canonical_codec == "hevc":
@@ -268,7 +309,7 @@ def render_video(
 
     dest = Path(output_path)
     dest_abs = dest.resolve()
-    expected_suffix = ".mov" if canonical_codec == "prores" else ".mp4"
+    expected_suffix = ".mov" if canonical_codec in ("prores", "prores_videotoolbox") else ".mp4"
     if dest_abs.suffix.lower() != expected_suffix:
         raise ValueError(f"output_path must have a {expected_suffix} suffix for codec={canonical_codec!r}")
     existed_before = dest_abs.exists()
@@ -360,7 +401,7 @@ def encode_mp4(
 
     dest = Path(output_path)
     dest_abs = dest.resolve()
-    expected_suffix = ".mov" if canonical_codec == "prores" else ".mp4"
+    expected_suffix = ".mov" if canonical_codec in ("prores", "prores_videotoolbox") else ".mp4"
     if dest_abs.suffix.lower() != expected_suffix:
         raise ValueError(f"output_path must have a {expected_suffix} suffix for codec={canonical_codec!r}")
     if dest_abs.exists() and not overwrite:
