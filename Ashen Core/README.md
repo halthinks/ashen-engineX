@@ -1,6 +1,6 @@
 # Meridian House · Ashen Core
 
-> **Upstream baseline note:** This guide documents the Windows x64 `0.1.0rc6` workflow. For `ashen-engineX 0.2.7` (headless Linux EGL, Python 3.10+, Cook-Torrance GGX PBR, OBJ/STL/GLB mesh loaders, and MP4 export), see the root `LINUX.md`, [API.md](API.md), and [NOTICES.md](NOTICES.md).
+> **Upstream baseline note:** This guide documents the Windows x64 `0.1.0rc6` workflow. For `ashen-engineX 0.2.8` (headless Linux EGL, Python 3.10+, Cook-Torrance GGX PBR, OBJ/STL/GLB mesh loaders, and MP4 export), see the root `LINUX.md`, [API.md](API.md), and [NOTICES.md](NOTICES.md).
 
 Ashen Engine was created and directed by Nick, with AI-assisted development. Core 0.1.0rc6.
 
