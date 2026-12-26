@@ -164,7 +164,7 @@ class PbrAndLoaderTests(unittest.TestCase):
     def test_version_and_pbr_sequence(self):
         import ashen_core
         from ashen_core import render_sequence
-        self.assertEqual(ashen_core.__version__, "0.2.7")
+        self.assertEqual(ashen_core.__version__, "0.2.8")
         scene = Scene(pbr=True, exposure=1.1)
         scene.add(box(1.0, 1.0, 1.0), Material("#d6a856", roughness=0.25, metallic=0.9, clearcoat=0.5))
         with tempfile.TemporaryDirectory() as tmp, Renderer(96, 64, shadow_size=128, samples=1) as renderer:
@@ -2126,7 +2126,7 @@ class PbrAndLoaderTests(unittest.TestCase):
         frag_src = _pkg_files("ashen_core").joinpath("shaders/surface.frag").read_text(encoding="utf-8")
         samplers = _re.findall(r"^\s*uniform\s+sampler2D\s+(\w+)\s*;", frag_src, flags=_re.MULTILINE)
         self.assertLessEqual(len(samplers), 16, f"OpenGL 3.3 / macOS 4.1 Core strictly caps fragment samplers at 16; found {len(samplers)}: {samplers}")
-        self.assertEqual(len(ashen_core.SUPPORTED_GLTF_EXTENSIONS), 13)
+        self.assertEqual(len(ashen_core.SUPPORTED_GLTF_EXTENSIONS), 14)
 
         # Verify distinct occlusion_texture (8x8) + metallic_roughness_texture (16x16) + anisotropy_texture (16x16) coexist without crosstalk
         occ_px = np.zeros((8, 8, 3), dtype=np.uint8)
@@ -2162,6 +2162,235 @@ class PbrAndLoaderTests(unittest.TestCase):
             sc.add(mesh, mat)
             img = renderer.render(sc, Camera.look_at((0.0, -0.01, 2.5), (0.0, 0.0, 0.0), fov=45.0))
             self.assertGreater(int(img[48, 68].mean()), int(img[48, 28].mean()) + 55)
+
+
+    def test_khr_materials_diffuse_transmission_backlit_and_energy_conservation(self):
+        from ashen_core import PunctualLight
+
+        pos = np.array([
+            [-1.0, -1.0, 0.0], [1.0, -1.0, 0.0], [1.0, 1.0, 0.0],
+            [-1.0, -1.0, 0.0], [1.0, 1.0, 0.0], [-1.0, 1.0, 0.0],
+        ], dtype=np.float32)
+        nrm = np.array([[0.0, 0.0, 1.0]] * 6, dtype=np.float32)
+        uv0 = np.array([[0.0, 1.0], [1.0, 1.0], [1.0, 0.0], [0.0, 1.0], [1.0, 0.0], [0.0, 0.0]], dtype=np.float32)
+        quad = Mesh(pos, nrm, uvs=uv0)
+
+        opaque_mat = Material("#3ca862", roughness=0.5, metallic=0.0, diffuse_transmission=0.0)
+        translucent_mat = Material(
+            "#3ca862",
+            roughness=0.5,
+            metallic=0.0,
+            diffuse_transmission=0.88,
+            diffuse_transmission_color=(0.18, 0.95, 0.36),
+        )
+        unlit_dt_mat = Material(
+            "#101010",
+            unlit=True,
+            diffuse_transmission=1.0,
+            diffuse_transmission_color=(1.0, 1.0, 1.0),
+        )
+
+        with Renderer(96, 96, shadow_size=128, samples=1) as renderer:
+            cam = Camera.look_at((0.0, -0.01, 2.4), (0.0, 0.0, 0.0), fov=45.0)
+            rear_light = PunctualLight.point(position=(0.0, 0.0, -1.2), color=(1.0, 0.9, 0.7), intensity=5.0, range=6.0)
+
+            # 1) Back-lit opposite-hemisphere (-N) test: opaque stays dark, diffuse-transmissive glows strongly green!
+            sc_op = Scene(sun=Sun(power=0.0), ambient=0.0, fog=0.0, horizon=(0, 0, 0), zenith=(0, 0, 0), pbr=True, fill_power=0.0, lights=(rear_light,))
+            sc_op.add(quad, opaque_mat)
+            px_op = renderer.render(sc_op, cam)[48, 48].astype(int)
+
+            sc_dt = Scene(sun=Sun(power=0.0), ambient=0.0, fog=0.0, horizon=(0, 0, 0), zenith=(0, 0, 0), pbr=True, fill_power=0.0, lights=(rear_light,))
+            sc_dt.add(quad, translucent_mat)
+            px_dt = renderer.render(sc_dt, cam)[48, 48].astype(int)
+
+            self.assertLessEqual(int(px_op.max()), 24)
+            self.assertGreater(int(px_dt[1]), 120)
+            self.assertGreater(int(px_dt[1]), int(px_dt[0]) + 40)
+
+            # 2) KHR_materials_unlit exclusion: intense rear light must NOT alter unlit baseColor!
+            sc_unlit = Scene(sun=Sun(power=0.0), ambient=0.0, fog=0.0, horizon=(0, 0, 0), zenith=(0, 0, 0), pbr=True, fill_power=0.0, lights=(rear_light,))
+            sc_unlit.add(quad, unlit_dt_mat)
+            px_unlit = renderer.render(sc_unlit, cam)[48, 48].astype(int)
+            self.assertLess(int(px_unlit.max()), 25)
+
+            # 3) Front-lit energy conservation: diffuse_transmission=0.88 scales front diffuse reflection down by (1 - 0.88)
+            front_light = PunctualLight.directional(direction=(0.25, 0.0, -0.968), color=(1.0, 1.0, 1.0), intensity=2.6)
+            sc_front_op = Scene(sun=Sun(power=0.0), ambient=0.0, fog=0.0, horizon=(0, 0, 0), zenith=(0, 0, 0), pbr=True, fill_power=0.0, lights=(front_light,))
+            sc_front_op.add(quad, opaque_mat)
+            px_front_op = renderer.render(sc_front_op, cam)[48, 48].astype(int)
+
+            sc_front_dt = Scene(sun=Sun(power=0.0), ambient=0.0, fog=0.0, horizon=(0, 0, 0), zenith=(0, 0, 0), pbr=True, fill_power=0.0, lights=(front_light,))
+            sc_front_dt.add(quad, translucent_mat)
+            px_front_dt = renderer.render(sc_front_dt, cam)[48, 48].astype(int)
+            self.assertGreater(int(px_front_op[1]), int(px_front_dt[1]) + 45)
+
+    def test_khr_materials_diffuse_transmission_glb_roundtrip_and_volume_attenuation(self):
+        # Left half of .a texture = 32 (low translucency), right half of .a texture = 255 (high translucency)
+        dt_rgba = np.full((16, 16, 4), 255, dtype=np.uint8)
+        dt_rgba[:, :8, 3] = 28
+        dt_rgba[:, 8:, 3] = 255
+        b0 = io.BytesIO()
+        Image.fromarray(dt_rgba, mode="RGBA").save(b0, format="PNG")
+        dt_png = b0.getvalue()
+
+        # sRGB diffuseTransmissionColorTexture: pure warm amber-emerald [40, 245, 90]
+        col_rgb = np.full((16, 16, 3), [40, 245, 90], dtype=np.uint8)
+        b1 = io.BytesIO()
+        Image.fromarray(col_rgb, mode="RGB").save(b1, format="PNG")
+        col_png = b1.getvalue()
+
+        pos = np.array([[-1.0, -1.0, 0.0], [1.0, -1.0, 0.0], [1.0, 1.0, 0.0], [-1.0, 1.0, 0.0]], dtype="<f4")
+        nrm = np.array([[0.0, 0.0, 1.0]] * 4, dtype="<f4")
+        uv0 = np.array([[0.0, 0.0], [0.0, 0.0], [0.0, 0.0], [0.0, 0.0]], dtype="<f4")
+        uv1 = np.array([[0.0, 1.0], [1.0, 1.0], [1.0, 0.0], [0.0, 0.0]], dtype="<f4")
+        idx = np.array([0, 1, 2, 0, 2, 3], dtype="<u2")
+
+        parts_raw = [pos.tobytes(), nrm.tobytes(), uv0.tobytes(), uv1.tobytes(), idx.tobytes(), dt_png, col_png]
+        chunks, bvs = [], []
+        for raw in parts_raw:
+            off = sum(len(c) for c in chunks)
+            chunks.append(raw + b"\x00" * ((4 - len(raw) % 4) % 4))
+            bvs.append({"buffer": 0, "byteOffset": off, "byteLength": len(raw)})
+        bin_blob = b"".join(chunks)
+
+        gltf = {
+            "asset": {"version": "2.0"},
+            "extensionsUsed": ["KHR_materials_diffuse_transmission", "KHR_materials_volume", "KHR_texture_transform"],
+            "scene": 0,
+            "scenes": [{"nodes": [0]}],
+            "nodes": [{"mesh": 0}],
+            "images": [{"bufferView": 5, "mimeType": "image/png"}, {"bufferView": 6, "mimeType": "image/png"}],
+            "textures": [{"source": 0}, {"source": 1}],
+            "materials": [{
+                "pbrMetallicRoughness": {"baseColorFactor": [0.2, 0.2, 0.2, 1.0], "metallicFactor": 0.0, "roughnessFactor": 0.45},
+                "extensions": {
+                    "KHR_materials_diffuse_transmission": {
+                        "diffuseTransmissionFactor": 0.92,
+                        "diffuseTransmissionColorFactor": [0.9, 1.0, 0.8],
+                        "diffuseTransmissionTexture": {
+                            "index": 0,
+                            "texCoord": 1,
+                            "extensions": {"KHR_texture_transform": {"scale": [1.0, 1.0]}},
+                        },
+                        "diffuseTransmissionColorTexture": {"index": 1, "texCoord": 1},
+                    },
+                    "KHR_materials_volume": {
+                        "thicknessFactor": 0.0,
+                        "attenuationDistance": 0.5,
+                        "attenuationColor": [0.15, 0.55, 0.25],
+                    },
+                },
+            }],
+            "meshes": [{"primitives": [{
+                "attributes": {"POSITION": 0, "NORMAL": 1, "TEXCOORD_0": 2, "TEXCOORD_1": 3},
+                "indices": 4,
+                "material": 0,
+            }]}],
+            "bufferViews": bvs,
+            "accessors": [
+                {"bufferView": 0, "componentType": 5126, "count": 4, "type": "VEC3", "min": [-1, -1, 0], "max": [1, 1, 0]},
+                {"bufferView": 1, "componentType": 5126, "count": 4, "type": "VEC3"},
+                {"bufferView": 2, "componentType": 5126, "count": 4, "type": "VEC2"},
+                {"bufferView": 3, "componentType": 5126, "count": 4, "type": "VEC2"},
+                {"bufferView": 4, "componentType": 5123, "count": 6, "type": "SCALAR"},
+            ],
+            "buffers": [{"byteLength": len(bin_blob)}],
+        }
+        jb = json.dumps(gltf).encode("utf-8")
+        jb += b" " * ((4 - len(jb) % 4) % 4)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            glb_path = Path(tmp) / "dt_volume.glb"
+            glb_path.write_bytes(
+                struct.pack("<4sII", b"glTF", 2, 12 + 8 + len(jb) + 8 + len(bin_blob))
+                + struct.pack("<II", len(jb), 0x4E4F534A) + jb
+                + struct.pack("<II", len(bin_blob), 0x004E4942) + bin_blob
+            )
+            loaded = load_glb(glb_path, y_up_to_z_up=False)
+            mesh, mat_thin = loaded[0]
+            self.assertIn("KHR_materials_diffuse_transmission", ashen_core.SUPPORTED_GLTF_EXTENSIONS)
+            self.assertAlmostEqual(mat_thin.diffuse_transmission, 0.92, places=5)
+            self.assertEqual(mat_thin.diffuse_transmission_uv_set, 1)
+            self.assertEqual(mat_thin.diffuse_transmission_color_uv_set, 1)
+
+            from dataclasses import replace as _replace
+            from ashen_core import PunctualLight
+            mat_thick = _replace(mat_thin, thickness=1.1)
+
+            with Renderer(128, 64, shadow_size=128, samples=1) as renderer:
+                cam = Camera.look_at((0.0, -0.01, 2.4), (0.0, 0.0, 0.0), fov=45.0)
+                rear = PunctualLight.directional(direction=(0.0, 0.0, 1.0), color=(1.0, 1.0, 1.0), intensity=2.8)
+
+                sc_thin = Scene(sun=Sun(power=0.0), ambient=0.0, fog=0.0, horizon=(0, 0, 0), zenith=(0, 0, 0), pbr=True, fill_power=0.0, lights=(rear,))
+                sc_thin.add(mesh, mat_thin)
+                img_thin = renderer.render(sc_thin, cam)
+
+                # Right half (.a=255 on TEXCOORD_1) transmits dramatically more green light than left half (.a=28)
+                self.assertGreater(int(img_thin[32, 80, 1]), int(img_thin[32, 48, 1]) + 75)
+
+                # Volumetric Beer-Lambert thickness=1.1 absorbs strongly compared to thin-walled thickness=0.0
+                sc_thick = Scene(sun=Sun(power=0.0), ambient=0.0, fog=0.0, horizon=(0, 0, 0), zenith=(0, 0, 0), pbr=True, fill_power=0.0, lights=(rear,))
+                sc_thick.add(mesh, mat_thick)
+                img_thick = renderer.render(sc_thick, cam)
+                self.assertGreater(int(img_thin[32, 80, 0]), int(img_thick[32, 80, 0]) + 15)
+                self.assertGreater(int(img_thin[32, 80, 1]), int(img_thick[32, 80, 1]) + 8)
+
+    def test_14_extensions_16_sampler_zero_crosstalk_matrix(self):
+        from ashen_core import PunctualLight
+
+        # Simultaneous independent textures on units 9 (.rgb), 10 (.rgb), and 12 (.rgba) with mismatched dimensions!
+        cc_tm = TextureMap(8, 8, 3, np.full((8, 8, 3), [200, 0, 0], dtype=np.uint8).tobytes())
+        cc_r_tm = TextureMap(12, 12, 3, np.full((12, 12, 3), [0, 60, 0], dtype=np.uint8).tobytes())
+        ir_tm = TextureMap(10, 10, 3, np.full((10, 10, 3), [180, 0, 0], dtype=np.uint8).tobytes())
+        ir_th_tm = TextureMap(16, 16, 3, np.full((16, 16, 3), [0, 190, 0], dtype=np.uint8).tobytes())
+        tr_tm = TextureMap(8, 8, 3, np.full((8, 8, 3), [0, 0, 0], dtype=np.uint8).tobytes())
+        th_tm = TextureMap(14, 14, 3, np.full((14, 14, 3), [0, 128, 0], dtype=np.uint8).tobytes())
+
+        # dt_col_tm splits R->unit9.b (20), G->unit10.b (30), B->unit12.b (250 => pure cobalt blue transmission!)
+        dt_col_px = np.full((20, 20, 3), [20, 30, 250], dtype=np.uint8)
+        dt_col_tm = TextureMap(20, 20, 3, dt_col_px.tobytes())
+        dt_fac_px = np.full((24, 24, 4), 255, dtype=np.uint8)
+        dt_fac_px[:, :12, 3] = 0
+        dt_fac_px[:, 12:, 3] = 255
+        dt_fac_tm = TextureMap(24, 24, 4, dt_fac_px.tobytes())
+
+        pos = np.array([
+            [-1.0, -1.0, 0.0], [1.0, -1.0, 0.0], [1.0, 1.0, 0.0],
+            [-1.0, -1.0, 0.0], [1.0, 1.0, 0.0], [-1.0, 1.0, 0.0],
+        ], dtype=np.float32)
+        nrm = np.array([[0.0, 0.0, 1.0]] * 6, dtype=np.float32)
+        uv0 = np.array([[0.0, 1.0], [1.0, 1.0], [1.0, 0.0], [0.0, 1.0], [1.0, 0.0], [0.0, 0.0]], dtype=np.float32)
+        mesh = Mesh(pos, nrm, uvs=uv0).compute_tangents()
+
+        mat = Material(
+            "#202020",
+            roughness=0.4,
+            metallic=0.0,
+            clearcoat=0.5,
+            clearcoat_roughness=0.2,
+            clearcoat_texture=cc_tm,
+            clearcoat_roughness_texture=cc_r_tm,
+            iridescence=0.25,
+            iridescence_texture=ir_tm,
+            iridescence_thickness_texture=ir_th_tm,
+            transmission=0.5,
+            transmission_texture=tr_tm,  # .r = 0 -> effective transmission = 0.0!
+            thickness=0.1,
+            thickness_texture=th_tm,
+            diffuse_transmission=0.95,
+            diffuse_transmission_texture=dt_fac_tm,
+            diffuse_transmission_color=(1.0, 1.0, 1.0),
+            diffuse_transmission_color_texture=dt_col_tm,
+        )
+        with Renderer(96, 64, shadow_size=128, samples=1) as renderer:
+            rear = PunctualLight.directional(direction=(0.0, 0.0, 1.0), color=(1.0, 1.0, 1.0), intensity=6.0)
+            sc = Scene(sun=Sun(power=0.0), ambient=0.0, fog=0.0, horizon=(0, 0, 0), zenith=(0, 0, 0), pbr=True, fill_power=0.0, lights=(rear,))
+            sc.add(mesh, mat)
+            img = renderer.render(sc, Camera.look_at((0.0, -0.01, 2.4), (0.0, 0.0, 0.0), fov=45.0))
+            # Left half has dt_fac_tm.a == 0 -> dark; right half has dt_fac_tm.a == 255 & dt_col=(20,30,250) -> strong Blue!
+            self.assertLessEqual(int(img[32, 36].max()), 18)
+            self.assertGreater(int(img[32, 60, 2]), 110)
+            self.assertGreater(int(img[32, 60, 2]), int(img[32, 60, 0]) + 70)
 
 
 if __name__ == "__main__":
