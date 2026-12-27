@@ -316,6 +316,30 @@ def render_video(
     if existed_before and not overwrite:
         raise FileExistsError(f"output video already exists: {dest}")
 
+    if (
+        getattr(renderer, "backend", None) == "metal"
+        and subframes == 1
+        and ffmpeg_bin is None
+        and canonical_codec in ("h264_videotoolbox", "hevc_videotoolbox", "prores_videotoolbox")
+        and hasattr(getattr(renderer, "ctx", None), "open_video_writer")
+        and hasattr(renderer, "_render_to_resolved")
+        and os.environ.get("ASHEN_METAL_VIDEO_PIPE", "").strip().lower() != "ffmpeg"
+    ):
+        dest_abs.parent.mkdir(parents=True, exist_ok=True)
+        writer = renderer.ctx.open_video_writer(dest_abs, canonical_codec, w, h, float(fps), int(crf))
+        try:
+            for idx, frame_num in enumerate(range(start, start + count)):
+                scene, camera = frame_scene(frame_num / fps)
+                renderer._render_to_resolved(scene, camera)
+                writer.append_fbo(renderer.resolved, idx)
+            writer.close(abort=False)
+        except BaseException:
+            writer.close(abort=True)
+            if not existed_before:
+                dest_abs.unlink(missing_ok=True)
+            raise
+        return dest
+
     exe = _resolve_ffmpeg(ffmpeg_bin)
     dest_abs.parent.mkdir(parents=True, exist_ok=True)
     cmd = [

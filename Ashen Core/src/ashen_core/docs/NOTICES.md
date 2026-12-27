@@ -1,4 +1,4 @@
-# Ashen Core · 0.2.9 (ashen-engineX fork of 0.1.0rc6)
+# Ashen Core · 0.3.0 (ashen-engineX fork of 0.1.0rc6)
 
 Copyright 2026 Nick
 
@@ -6,12 +6,13 @@ Ashen Engine was created and directed by Nick, with AI-assisted development.
 
 ## Apache License, Version 2.0
 
-The Apache License, Version 2.0 applies to Nick’s eligible original contributions to the engine, ordered passes, shaders, launcher, scripts, tests, build and source configuration, the four examples (Meridian House, Colonnade, Courtyard and Mobile), editable scene and shot templates, and original guide and notice prose in both locations. See the [complete licence](LICENSE.txt), [official text](https://www.apache.org/licenses/LICENSE-2.0.txt) and the NOTICE file. Supplied as is, without warranties or conditions except as the licence or law requires. No trade mark grant beyond the licence. This edition revises setup, viewing, guidance, notices and verification references. Viewing copies use the existing, separately installed Pillow dependency. No codec binary is included. In upstream 0.1.0rc6 the rendering logic was unchanged; fork modifications in ashen-engineX 0.2.9 are itemized below.
+The Apache License, Version 2.0 applies to Nick’s eligible original contributions to the engine, ordered passes, shaders, launcher, scripts, tests, build and source configuration, the four examples (Meridian House, Colonnade, Courtyard and Mobile), editable scene and shot templates, and original guide and notice prose in both locations. See the [complete licence](LICENSE.txt), [official text](https://www.apache.org/licenses/LICENSE-2.0.txt) and the NOTICE file. Supplied as is, without warranties or conditions except as the licence or law requires. No trade mark grant beyond the licence. This edition revises setup, viewing, guidance, notices and verification references. Viewing copies use the existing, separately installed Pillow dependency. No codec binary is included. In upstream 0.1.0rc6 the rendering logic was unchanged; fork modifications in ashen-engineX 0.3.0 are itemized below.
 
-## Fork modifications (ashen-engineX · 0.2.9)
+## Fork modifications (ashen-engineX · 0.3.0)
 
 Modified in 2026 by `halthinks` ([halthinks/ashen-engineX](https://github.com/halthinks/ashen-engineX)) from Ashen Core `0.1.0rc6` under the Apache License, Version 2.0:
 
+- Native macOS Apple Silicon `Metal.framework` offscreen GPU rasterization backend (`ASHEN_GL_BACKEND=metal`, `--backend metal`) with pre-transpiled static MSL 2.4 shaders (`shaders/metal/*.metal`, `metal_manifest.json`), ARM64 NEON unified-memory readback, `2x`/`4x` `texture2d_ms` MSAA resolve, and zero-copy `IOSurface` / `CVMetalTextureCache` / `AVAssetWriter` direct hardware `VideoToolbox` video streaming (`h264_videotoolbox`, `hevc_videotoolbox`, `prores_videotoolbox`) in `metal_backend.py`, `_metal_bridge.m`, `renderer.py`, and `output.py`.
 - Headless Linux OpenGL 3.3 context auto-selection (`egl`, `x11`, `osmesa`) and GPU `device_index` routing in `renderer.py` and `cli.py`, plus Python 3.10+ portability across `pyproject.toml`, `first_shot.py`, `safe_setup.py`, and `watch.py`.
 - BT.709 / FFmpeg 8 H.264, HEVC (`hvc1`), and 10-bit ProRes 422 video encoding (including NVIDIA NVENC and macOS Apple Silicon VideoToolbox hardware encoders) and zero-PNG direct pipe streaming (`render_video`, `encode_mp4`, `ashen stream`, `ashen encode`, `ashen sequence --mp4 --no-pngs`) in `output.py` and `cli.py`.
 - Optional Cook-Torrance GGX physically based shading (`Scene(pbr=True)`), clearcoat, emissive, ambient-occlusion, and `OPAQUE`/`MASK`/`BLEND` alpha material channels, HDR equirectangular (`.hdr` / `.exr`) and procedural studio softbox IBL, opposing fill light, 5-mip `RGBA16F` Jimenez dual-filter HDR bloom (`bloom_strength`, `bloom_threshold`, `bloom_knee`, `bloom_radius`), and ACES filmic tone mapping in `scene.py`, `renderer.py`, `shaders/sky.frag`, `shaders/depth.frag`, `shaders/surface.vert`, `shaders/surface.frag`, `shaders/bloom_down.frag`, `shaders/bloom_up.frag`, and `shaders/bloom_composite.frag`.
@@ -42,4 +43,4 @@ Use windows-build.lock and windows-runtime.lock. Version lists, lock values, che
 
 These wheels are installed separately. Retain their original licences, copyright, component and attribution notices including vendored libraries, codecs and compiler runtimes. See each wheel’s .dist-info and bundled notices. Review the full upstream conditions before redistributing dependencies. Python and its components retain their own terms. No interpreter, third-party wheel, encoder or driver is supplied.
 
-[What can I do?](WHAT_CAN_I_DO.md) · Upstream 0.1.0rc6 questions or reports: support@ashenengine.com · Fork (`ashen-engineX` 0.2.9) issues: https://github.com/halthinks/ashen-engineX/issues. Omit personal details, credentials and private logs.
+[What can I do?](WHAT_CAN_I_DO.md) · Upstream 0.1.0rc6 questions or reports: support@ashenengine.com · Fork (`ashen-engineX` 0.3.0) issues: https://github.com/halthinks/ashen-engineX/issues. Omit personal details, credentials and private logs.

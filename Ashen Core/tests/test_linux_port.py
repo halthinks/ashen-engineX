@@ -1,5 +1,6 @@
 """Tests for Linux headless OpenGL context selection, BT.709 MP4 encoding, camera roll, and motion blur."""
 import os
+import sys
 from pathlib import Path
 import shutil
 import subprocess
@@ -457,6 +458,106 @@ class LinuxBackendSelectionTests(unittest.TestCase):
         t_norms = np.linalg.norm(clipped[:, 10:13], axis=1)
         self.assertTrue(np.allclose(n_norms, 1.0, atol=1e-5))
         self.assertTrue(np.allclose(t_norms, 1.0, atol=1e-5))
+
+
+
+    @unittest.skipUnless(sys.platform == "darwin", "macOS Metal GPU backend tests require darwin")
+    def test_macos_metal_backend_selection_and_doctor_cli(self):
+        ctx, used = _create_context(require=330, backend="metal")
+        try:
+            self.assertEqual(used, "metal")
+            self.assertIn("Metal", ctx.info["GL_RENDERER"])
+            self.assertGreaterEqual(ctx.info["GL_MAX_TEXTURE_SIZE"], 16384)
+            self.assertGreaterEqual(ctx.max_samples, 4)
+        finally:
+            ctx.release()
+        with patch.dict(os.environ, {"ASHEN_GL_BACKEND": "metal"}, clear=False):
+            ctx2, used2 = _create_context(require=330)
+            try:
+                self.assertEqual(used2, "metal")
+            finally:
+                ctx2.release()
+
+    @unittest.skipUnless(sys.platform == "darwin", "macOS Metal GPU backend tests require darwin")
+    def test_macos_metal_msaa_hdr_bloom_and_refraction(self):
+        from ashen_core import EnvironmentMap, Material, PunctualLight, Scene, Sun, box, ring
+        env_arr = np.full((32, 64, 3), 0.04, dtype=np.float32)
+        env_arr[4:10, 20:28] = (6.0, 8.0, 11.0)
+        s = Scene(
+            sun=Sun(direction=(-0.4, -0.5, 0.75), power=0.6),
+            reflection_z=0.0,
+            pbr=True,
+            env_map=EnvironmentMap.from_array(env_arr),
+            env_background=True,
+            bloom_strength=0.25,
+            bloom_threshold=1.0,
+            bloom_knee=0.4,
+            bloom_radius=0.9,
+        )
+        s.add(box(3.0, 3.0, 0.08), Material("#10141c", roughness=0.2, metallic=0.4, reflection=0.35), position=(0, 0, -0.08))
+        s.add(ring(0.32, 0.06), Material("#111111", emissive="#ffffff", emissive_color=(1.0, 0.45, 0.12), emissive_strength=16.0), position=(0, 0, 0.5))
+        s.add(
+            box(0.9, 0.18, 0.9),
+            Material("#f5fbff", alpha=0.28, alpha_mode="BLEND", roughness=0.05, ior=1.52, transmission=0.92, dispersion=0.35),
+            position=(0, -0.45, 0.45),
+        )
+        s.add_light(PunctualLight.point(position=(0.4, -0.8, 1.1), color=(0.3, 0.8, 1.0), intensity=3.0, range=5.0))
+        cam = Camera.look_at((0.0, -2.4, 1.05), (0.0, 0.0, 0.42), fov=38.0)
+        for samp in (1, 2, 4):
+            with Renderer(128, 72, shadow_size=256, samples=samp, backend="metal") as r:
+                self.assertEqual(r.backend, "metal")
+                self.assertFalse(r._needs_frustum_preclip)
+                rgb = r.render(s, cam)
+                self.assertEqual(rgb.shape, (72, 128, 3))
+                self.assertGreater(int(rgb.max()), 180)
+                self.assertGreater(float(np.ptp(rgb)), 120.0)
+
+    @unittest.skipUnless(sys.platform == "darwin", "macOS Metal vs CGL pixel parity requires darwin")
+    def test_macos_metal_vs_cgl_pixel_parity(self):
+        from ashen_core.examples import SCENES
+        scene, cam = SCENES["colonnade"](0.25)
+        with Renderer(120, 68, shadow_size=256, samples=1, backend="metal") as rm:
+            rgb_metal = rm.render(scene, cam)
+        with Renderer(120, 68, shadow_size=256, samples=1, backend="cgl") as rc:
+            rgb_cgl = rc.render(scene, cam)
+        mae = float(np.abs(rgb_metal.astype(np.float64) - rgb_cgl.astype(np.float64)).mean())
+        self.assertLess(mae, 1.0)
+
+
+
+    @unittest.skipUnless(sys.platform == "darwin", "macOS zero-copy IOSurface VideoToolbox requires darwin")
+    def test_macos_metal_zerocopy_iosurface_videotoolbox_orientation_and_bt709(self):
+        ffmpeg_exe = shutil.which("ffmpeg")
+        if not ffmpeg_exe:
+            self.skipTest("ffmpeg required to decode and verify zero-copy VideoToolbox output")
+        from ashen_core.examples import SCENES
+        with tempfile.TemporaryDirectory() as tmp:
+            with Renderer(160, 96, shadow_size=256, samples=2, backend="metal") as r:
+                ref_scene, ref_cam = SCENES["colonnade"](0.0)
+                ref_rgb = r.render(ref_scene, ref_cam)
+                for codec, ext, expected_tag in (
+                    ("prores_videotoolbox", ".mov", "yuv422p10le"),
+                    ("hevc_videotoolbox", ".mp4", "hvc1"),
+                    ("h264_videotoolbox", ".mp4", "avc1"),
+                ):
+                    out_p = Path(tmp) / f"zc_{codec}{ext}"
+                    render_video(r, lambda t: SCENES["colonnade"](t), out_p, count=3, fps=24, codec=codec, crf=14, overwrite=True)
+                    self.assertTrue(out_p.is_file())
+                    probe = subprocess.run([ffmpeg_exe, "-hide_banner", "-i", str(out_p)], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True).stdout.lower()
+                    self.assertIn("bt709", probe)
+                    self.assertIn(expected_tag, probe)
+                    dec_raw = subprocess.run(
+                        [
+                            ffmpeg_exe, "-hide_banner", "-loglevel", "error",
+                            "-i", str(out_p), "-frames:v", "1",
+                            "-vf", "scale=in_color_matrix=bt709:in_range=tv:out_range=pc",
+                            "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1",
+                        ],
+                        stdout=subprocess.PIPE, check=True,
+                    ).stdout
+                    dec = np.frombuffer(dec_raw, dtype=np.uint8).reshape(96, 160, 3)
+                    mae = float(np.abs(dec.astype(np.float64) - ref_rgb.astype(np.float64)).mean())
+                    self.assertLess(mae, 6.0, f"{codec} zero-copy IOSurface MAE too high: {mae}")
 
 
 if __name__ == "__main__":

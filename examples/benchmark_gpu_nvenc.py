@@ -143,7 +143,7 @@ def main() -> None:
     results = []
     with tempfile.TemporaryDirectory(prefix="ashen_gpu_bench_") as tmp_str:
         tmp = Path(tmp_str)
-        if args.scene in ("full14", "full14_bloom"):
+        if args.scene == "full14":
             glb_path = tmp / "bench_full14.glb"
             _write_diffuse_transmission_glb(glb_path)
             scene = build_showcase_scene(glb_path)
@@ -184,7 +184,7 @@ def main() -> None:
                     suite_codecs.append("h264_videotoolbox")
                 elif "libx264" in encoders:
                     suite_codecs.append("h264")
-            if res_key in ("1080p", "4k"):
+            if res_key in ("1080p", "4k") or has_prores_vt:
                 if has_prores_vt:
                     suite_codecs.append("prores_videotoolbox")
                 elif has_prores:

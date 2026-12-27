@@ -14,7 +14,7 @@ from PIL import Image
 
 from .scene import MAX_PUNCTUAL_LIGHTS, Camera, EnvironmentMap, PunctualLight, Scene, TextureMap, unit, vector, view_matrix
 
-_VALID_BACKENDS = frozenset({"auto", "default", "egl", "x11", "osmesa", "wgl", "cgl", "headless"})
+_VALID_BACKENDS = frozenset({"auto", "default", "egl", "x11", "osmesa", "wgl", "cgl", "metal", "headless"})
 _VERTEX_FORMAT = "3f 3f 2f 2f 4f 3f 3f 1f 2f 3f"
 _VERTEX_ATTRS = ("point", "normal", "uv", "uv1", "tangent", "pigment", "finish", "mirror", "coat", "glow")
 _IDENTITY_UV_PACKED = (1.0, 0.0, 0.0, 1.0, 0.0, 0.0)
@@ -49,6 +49,9 @@ def _create_context(require=330, backend=None, device_index=None):
     idx = _parse_device_index(device_index)
 
     def _try(name):
+        if name == "metal":
+            from .metal_backend import MetalContext
+            return MetalContext(), "metal"
         kwargs = {"require": require}
         # glcontext selects X11/GLX on Linux and native Apple CGL on macOS when backend is omitted.
         if name and name not in ("default", "x11", "cgl"):
@@ -515,6 +518,12 @@ class Renderer:
 
     def render(self, scene: Scene, camera: Camera, *, shadows=True):
         """Return top-down RGB8. Rebuild scene buffers from current instances."""
+        self._render_to_resolved(scene, camera, shadows=shadows)
+        rgb = self.resolved.read(components=3, alignment=1)
+        return np.frombuffer(rgb, dtype='u1').reshape(self.height, self.width, 3)[::-1].copy()
+
+    def _render_to_resolved(self, scene: Scene, camera: Camera, *, shadows=True):
+        """Render scene into self.resolved without reading pixels back to CPU memory."""
         if self._closed:
             raise RuntimeError("Renderer is closed")
         if not np.isfinite([scene.ambient, scene.fog, scene.exposure, scene.fill_power]).all() or min(scene.ambient, scene.fog, scene.fill_power) < 0 or scene.exposure <= 0:
@@ -1240,5 +1249,3 @@ class Renderer:
                 self.bloom_composite["pbr_enabled"].value = bool(scene.pbr)
                 self.bloom_composite_vao.render(vertices=3)
                 self.fallback_texture.use(1)
-            rgb = self.resolved.read(components=3, alignment=1)
-            return np.frombuffer(rgb, dtype='u1').reshape(self.height, self.width, 3)[::-1].copy()
