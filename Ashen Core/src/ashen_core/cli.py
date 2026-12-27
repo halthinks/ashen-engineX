@@ -50,7 +50,7 @@ def _nvidia_egl_hint(device: dict, backend: str, *, platform: str | None = None)
 
 
 def _add_gl_args(cmd):
-    cmd.add_argument("--backend", default=None, choices=("auto", "default", "egl", "x11", "osmesa", "wgl", "cgl", "headless"), help="OpenGL context backend (auto, egl, cgl, wgl, x11, osmesa)")
+    cmd.add_argument("--backend", default=None, choices=("auto", "default", "egl", "x11", "osmesa", "wgl", "cgl", "metal", "headless"), help="GPU context backend (auto, metal, egl, cgl, wgl, x11, osmesa)")
     cmd.add_argument("--device-index", type=int, default=None, help="EGL GPU device index on Linux")
 
 

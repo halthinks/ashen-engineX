@@ -1,0 +1,1164 @@
+{
+  "by_glsl_sha256": {
+    "10f72ae7f27e6ad87e5c4521d4dc3487e8760fb49988711396b1d8c6e020d20c": "sky",
+    "3c619bdb5382aa198dcd292563e47b65456b01d39ab066a85322826839bbba93": "bloom_composite",
+    "61f288346a36578e5020cd5389003b2189d0fd61fbb485b14f9d85e652dc4986": "surface",
+    "9768029e232f7c138a4524750240c1dc5c3d04722f25f2887d5d3d2f6a4b9507": "bloom_down",
+    "c2047ab19fdeedfbc7e8751bcc981c52f05419cfc4788c69fddf9152268974c1": "bloom_up",
+    "f1da8cb6d1cd80c6dd07303a65b6c4d02aa4de5aef064abb702aa2420120c36b": "depth"
+  },
+  "programs": {
+    "bloom_composite": {
+      "attributes": {},
+      "fs_entry": "bloom_composite_fs",
+      "fs_file": "bloom_composite_frag.metal",
+      "fs_has_ubo": true,
+      "samplers": {
+        "bloom_map": {
+          "fs_slot": 1,
+          "vs_slot": -1
+        },
+        "hdr_scene_map": {
+          "fs_slot": 0,
+          "vs_slot": -1
+        }
+      },
+      "ubo_size": 16,
+      "uniforms": {
+        "bloom_strength": {
+          "array": 0,
+          "bytes": 4,
+          "count": 1,
+          "fmt": "f",
+          "is_bool": false,
+          "offset": 0,
+          "stride": 4,
+          "type": "float"
+        },
+        "pbr_enabled": {
+          "array": 0,
+          "bytes": 4,
+          "count": 1,
+          "fmt": "i",
+          "is_bool": true,
+          "offset": 4,
+          "stride": 4,
+          "type": "int"
+        }
+      },
+      "vs_entry": "bloom_composite_vs",
+      "vs_file": "bloom_composite_vert.metal",
+      "vs_has_ubo": false
+    },
+    "bloom_down": {
+      "attributes": {},
+      "fs_entry": "bloom_down_fs",
+      "fs_file": "bloom_down_frag.metal",
+      "fs_has_ubo": true,
+      "samplers": {
+        "src_map": {
+          "fs_slot": 0,
+          "vs_slot": -1
+        }
+      },
+      "ubo_size": 32,
+      "uniforms": {
+        "bloom_knee": {
+          "array": 0,
+          "bytes": 4,
+          "count": 1,
+          "fmt": "f",
+          "is_bool": false,
+          "offset": 16,
+          "stride": 4,
+          "type": "float"
+        },
+        "bloom_threshold": {
+          "array": 0,
+          "bytes": 4,
+          "count": 1,
+          "fmt": "f",
+          "is_bool": false,
+          "offset": 12,
+          "stride": 4,
+          "type": "float"
+        },
+        "first_pass": {
+          "array": 0,
+          "bytes": 4,
+          "count": 1,
+          "fmt": "i",
+          "is_bool": false,
+          "offset": 8,
+          "stride": 4,
+          "type": "int"
+        },
+        "src_texel": {
+          "array": 0,
+          "bytes": 8,
+          "count": 2,
+          "fmt": "f",
+          "is_bool": false,
+          "offset": 0,
+          "stride": 8,
+          "type": "vec2"
+        }
+      },
+      "vs_entry": "bloom_down_vs",
+      "vs_file": "bloom_down_vert.metal",
+      "vs_has_ubo": false
+    },
+    "bloom_up": {
+      "attributes": {},
+      "fs_entry": "bloom_up_fs",
+      "fs_file": "bloom_up_frag.metal",
+      "fs_has_ubo": true,
+      "samplers": {
+        "src_map": {
+          "fs_slot": 0,
+          "vs_slot": -1
+        }
+      },
+      "ubo_size": 16,
+      "uniforms": {
+        "tent_step": {
+          "array": 0,
+          "bytes": 8,
+          "count": 2,
+          "fmt": "f",
+          "is_bool": false,
+          "offset": 0,
+          "stride": 8,
+          "type": "vec2"
+        }
+      },
+      "vs_entry": "bloom_up_vs",
+      "vs_file": "bloom_up_vert.metal",
+      "vs_has_ubo": false
+    },
+    "depth": {
+      "attributes": {
+        "point": {
+          "location": 0,
+          "type": "vec3"
+        },
+        "uv": {
+          "location": 1,
+          "type": "vec2"
+        }
+      },
+      "fs_entry": "depth_fs",
+      "fs_file": "depth_frag.metal",
+      "fs_has_ubo": true,
+      "samplers": {
+        "base_color_map": {
+          "fs_slot": 0,
+          "vs_slot": -1
+        }
+      },
+      "ubo_size": 112,
+      "uniforms": {
+        "alpha_cutoff": {
+          "array": 0,
+          "bytes": 4,
+          "count": 1,
+          "fmt": "f",
+          "is_bool": false,
+          "offset": 76,
+          "stride": 4,
+          "type": "float"
+        },
+        "base_alpha": {
+          "array": 0,
+          "bytes": 4,
+          "count": 1,
+          "fmt": "f",
+          "is_bool": false,
+          "offset": 72,
+          "stride": 4,
+          "type": "float"
+        },
+        "base_uv_mat": {
+          "array": 0,
+          "bytes": 16,
+          "count": 4,
+          "fmt": "f",
+          "is_bool": false,
+          "offset": 80,
+          "stride": 16,
+          "type": "vec4"
+        },
+        "base_uv_off": {
+          "array": 0,
+          "bytes": 8,
+          "count": 2,
+          "fmt": "f",
+          "is_bool": false,
+          "offset": 96,
+          "stride": 8,
+          "type": "vec2"
+        },
+        "has_base_tex": {
+          "array": 0,
+          "bytes": 4,
+          "count": 1,
+          "fmt": "i",
+          "is_bool": false,
+          "offset": 68,
+          "stride": 4,
+          "type": "int"
+        },
+        "mask_mode": {
+          "array": 0,
+          "bytes": 4,
+          "count": 1,
+          "fmt": "i",
+          "is_bool": false,
+          "offset": 64,
+          "stride": 4,
+          "type": "int"
+        },
+        "sun_matrix": {
+          "array": 0,
+          "bytes": 64,
+          "count": 16,
+          "fmt": "f",
+          "is_bool": false,
+          "offset": 0,
+          "stride": 64,
+          "type": "mat4"
+        }
+      },
+      "vs_entry": "depth_vs",
+      "vs_file": "depth_vert.metal",
+      "vs_has_ubo": true
+    },
+    "sky": {
+      "attributes": {},
+      "fs_entry": "sky_fs",
+      "fs_file": "sky_frag.metal",
+      "fs_has_ubo": true,
+      "samplers": {
+        "env_map": {
+          "fs_slot": 0,
+          "vs_slot": -1
+        }
+      },
+      "ubo_size": 160,
+      "uniforms": {
+        "env_intensity": {
+          "array": 0,
+          "bytes": 4,
+          "count": 1,
+          "fmt": "f",
+          "is_bool": false,
+          "offset": 128,
+          "stride": 4,
+          "type": "float"
+        },
+        "env_rot_rad": {
+          "array": 0,
+          "bytes": 4,
+          "count": 1,
+          "fmt": "f",
+          "is_bool": false,
+          "offset": 132,
+          "stride": 4,
+          "type": "float"
+        },
+        "exposure": {
+          "array": 0,
+          "bytes": 4,
+          "count": 1,
+          "fmt": "f",
+          "is_bool": false,
+          "offset": 136,
+          "stride": 4,
+          "type": "float"
+        },
+        "eye": {
+          "array": 0,
+          "bytes": 12,
+          "count": 3,
+          "fmt": "f",
+          "is_bool": false,
+          "offset": 64,
+          "stride": 12,
+          "type": "vec3"
+        },
+        "hdr_linear_output": {
+          "array": 0,
+          "bytes": 4,
+          "count": 1,
+          "fmt": "i",
+          "is_bool": true,
+          "offset": 144,
+          "stride": 4,
+          "type": "int"
+        },
+        "horizon": {
+          "array": 0,
+          "bytes": 12,
+          "count": 3,
+          "fmt": "f",
+          "is_bool": false,
+          "offset": 80,
+          "stride": 12,
+          "type": "vec3"
+        },
+        "inverse_camera": {
+          "array": 0,
+          "bytes": 64,
+          "count": 16,
+          "fmt": "f",
+          "is_bool": false,
+          "offset": 0,
+          "stride": 64,
+          "type": "mat4"
+        },
+        "light_dir": {
+          "array": 0,
+          "bytes": 12,
+          "count": 3,
+          "fmt": "f",
+          "is_bool": false,
+          "offset": 112,
+          "stride": 12,
+          "type": "vec3"
+        },
+        "pbr_enabled": {
+          "array": 0,
+          "bytes": 4,
+          "count": 1,
+          "fmt": "i",
+          "is_bool": true,
+          "offset": 140,
+          "stride": 4,
+          "type": "int"
+        },
+        "use_env_sky": {
+          "array": 0,
+          "bytes": 4,
+          "count": 1,
+          "fmt": "i",
+          "is_bool": false,
+          "offset": 124,
+          "stride": 4,
+          "type": "int"
+        },
+        "zenith": {
+          "array": 0,
+          "bytes": 12,
+          "count": 3,
+          "fmt": "f",
+          "is_bool": false,
+          "offset": 96,
+          "stride": 12,
+          "type": "vec3"
+        }
+      },
+      "vs_entry": "sky_vs",
+      "vs_file": "sky_vert.metal",
+      "vs_has_ubo": false
+    },
+    "surface": {
+      "attributes": {
+        "coat": {
+          "location": 8,
+          "type": "vec2"
+        },
+        "finish": {
+          "location": 6,
+          "type": "vec3"
+        },
+        "glow": {
+          "location": 9,
+          "type": "vec3"
+        },
+        "mirror": {
+          "location": 7,
+          "type": "float"
+        },
+        "normal": {
+          "location": 1,
+          "type": "vec3"
+        },
+        "pigment": {
+          "location": 5,
+          "type": "vec3"
+        },
+        "point": {
+          "location": 0,
+          "type": "vec3"
+        },
+        "tangent": {
+          "location": 4,
+          "type": "vec4"
+        },
+        "uv": {
+          "location": 2,
+          "type": "vec2"
+        },
+        "uv1": {
+          "location": 3,
+          "type": "vec2"
+        }
+      },
+      "fs_entry": "surface_fs",
+      "fs_file": "surface_frag.metal",
+      "fs_has_ubo": true,
+      "samplers": {
+        "anisotropy_map": {
+          "fs_slot": 13,
+          "vs_slot": -1
+        },
+        "base_color_map": {
+          "fs_slot": 3,
+          "vs_slot": -1
+        },
+        "caster_slope_map": {
+          "fs_slot": 2,
+          "vs_slot": -1
+        },
+        "clearcoat_map": {
+          "fs_slot": 7,
+          "vs_slot": -1
+        },
+        "clearcoat_normal_map": {
+          "fs_slot": 5,
+          "vs_slot": -1
+        },
+        "emissive_map": {
+          "fs_slot": 8,
+          "vs_slot": -1
+        },
+        "env_map": {
+          "fs_slot": 0,
+          "vs_slot": -1
+        },
+        "iridescence_map": {
+          "fs_slot": 10,
+          "vs_slot": -1
+        },
+        "metallic_roughness_map": {
+          "fs_slot": 6,
+          "vs_slot": -1
+        },
+        "mirror_map": {
+          "fs_slot": 15,
+          "vs_slot": -1
+        },
+        "normal_map": {
+          "fs_slot": 4,
+          "vs_slot": -1
+        },
+        "scene_grab_map": {
+          "fs_slot": 14,
+          "vs_slot": -1
+        },
+        "shadow_map": {
+          "fs_slot": 1,
+          "vs_slot": -1
+        },
+        "sheen_map": {
+          "fs_slot": 12,
+          "vs_slot": -1
+        },
+        "specular_map": {
+          "fs_slot": 11,
+          "vs_slot": -1
+        },
+        "transmission_map": {
+          "fs_slot": 9,
+          "vs_slot": -1
+        }
+      },
+      "ubo_size": 3536,
+      "uniforms": {
+        "alpha_cutoff": {
+          "array": 0,
+          "bytes": 4,
+          "count": 1,
+          "fmt": "f",
+          "is_bool": false,
+          "offset": 1348,
+          "stride": 4,
+          "type": "float"
+        },
+        "alpha_mode": {
+          "array": 0,
+          "bytes": 4,
+          "count": 1,
+          "fmt": "i",
+          "is_bool": false,
+          "offset": 1340,
+          "stride": 4,
+          "type": "int"
+        },
+        "ambient": {
+          "array": 0,
+          "bytes": 4,
+          "count": 1,
+          "fmt": "f",
+          "is_bool": false,
+          "offset": 1424,
+          "stride": 4,
+          "type": "float"
+        },
+        "anisotropy_rotation_cs": {
+          "array": 0,
+          "bytes": 8,
+          "count": 2,
+          "fmt": "f",
+          "is_bool": false,
+          "offset": 312,
+          "stride": 8,
+          "type": "vec2"
+        },
+        "anisotropy_strength": {
+          "array": 0,
+          "bytes": 4,
+          "count": 1,
+          "fmt": "f",
+          "is_bool": false,
+          "offset": 304,
+          "stride": 4,
+          "type": "float"
+        },
+        "base_alpha": {
+          "array": 0,
+          "bytes": 4,
+          "count": 1,
+          "fmt": "f",
+          "is_bool": false,
+          "offset": 1344,
+          "stride": 4,
+          "type": "float"
+        },
+        "camera_matrix": {
+          "array": 0,
+          "bytes": 64,
+          "count": 16,
+          "fmt": "f",
+          "is_bool": false,
+          "offset": 0,
+          "stride": 64,
+          "type": "mat4"
+        },
+        "clearcoat_normal_scale": {
+          "array": 0,
+          "bytes": 4,
+          "count": 1,
+          "fmt": "f",
+          "is_bool": false,
+          "offset": 1332,
+          "stride": 4,
+          "type": "float"
+        },
+        "coat_tex_flags": {
+          "array": 0,
+          "bytes": 12,
+          "count": 3,
+          "fmt": "i",
+          "is_bool": false,
+          "offset": 176,
+          "stride": 12,
+          "type": "ivec3"
+        },
+        "dielectric_f0": {
+          "array": 0,
+          "bytes": 4,
+          "count": 1,
+          "fmt": "f",
+          "is_bool": false,
+          "offset": 256,
+          "stride": 4,
+          "type": "float"
+        },
+        "diffuse_transmission_color_factor": {
+          "array": 0,
+          "bytes": 12,
+          "count": 3,
+          "fmt": "f",
+          "is_bool": false,
+          "offset": 336,
+          "stride": 12,
+          "type": "vec3"
+        },
+        "diffuse_transmission_factor": {
+          "array": 0,
+          "bytes": 4,
+          "count": 1,
+          "fmt": "f",
+          "is_bool": false,
+          "offset": 324,
+          "stride": 4,
+          "type": "float"
+        },
+        "dispersion_factor": {
+          "array": 0,
+          "bytes": 4,
+          "count": 1,
+          "fmt": "f",
+          "is_bool": false,
+          "offset": 320,
+          "stride": 4,
+          "type": "float"
+        },
+        "dt_tex_flags": {
+          "array": 0,
+          "bytes": 8,
+          "count": 2,
+          "fmt": "i",
+          "is_bool": false,
+          "offset": 224,
+          "stride": 8,
+          "type": "ivec2"
+        },
+        "env_background_on": {
+          "array": 0,
+          "bytes": 4,
+          "count": 1,
+          "fmt": "i",
+          "is_bool": false,
+          "offset": 400,
+          "stride": 4,
+          "type": "int"
+        },
+        "env_intensity": {
+          "array": 0,
+          "bytes": 4,
+          "count": 1,
+          "fmt": "f",
+          "is_bool": false,
+          "offset": 404,
+          "stride": 4,
+          "type": "float"
+        },
+        "env_max_mip": {
+          "array": 0,
+          "bytes": 4,
+          "count": 1,
+          "fmt": "f",
+          "is_bool": false,
+          "offset": 412,
+          "stride": 4,
+          "type": "float"
+        },
+        "env_rot_rad": {
+          "array": 0,
+          "bytes": 4,
+          "count": 1,
+          "fmt": "f",
+          "is_bool": false,
+          "offset": 408,
+          "stride": 4,
+          "type": "float"
+        },
+        "exposure": {
+          "array": 0,
+          "bytes": 4,
+          "count": 1,
+          "fmt": "f",
+          "is_bool": false,
+          "offset": 1444,
+          "stride": 4,
+          "type": "float"
+        },
+        "eye": {
+          "array": 0,
+          "bytes": 12,
+          "count": 3,
+          "fmt": "f",
+          "is_bool": false,
+          "offset": 1392,
+          "stride": 12,
+          "type": "vec3"
+        },
+        "fill_color": {
+          "array": 0,
+          "bytes": 12,
+          "count": 3,
+          "fmt": "f",
+          "is_bool": false,
+          "offset": 1456,
+          "stride": 12,
+          "type": "vec3"
+        },
+        "fill_power": {
+          "array": 0,
+          "bytes": 4,
+          "count": 1,
+          "fmt": "f",
+          "is_bool": false,
+          "offset": 1468,
+          "stride": 4,
+          "type": "float"
+        },
+        "fog_density": {
+          "array": 0,
+          "bytes": 4,
+          "count": 1,
+          "fmt": "f",
+          "is_bool": false,
+          "offset": 1428,
+          "stride": 4,
+          "type": "float"
+        },
+        "grab_max_mip": {
+          "array": 0,
+          "bytes": 4,
+          "count": 1,
+          "fmt": "f",
+          "is_bool": false,
+          "offset": 248,
+          "stride": 4,
+          "type": "float"
+        },
+        "has_anisotropy_map": {
+          "array": 0,
+          "bytes": 4,
+          "count": 1,
+          "fmt": "i",
+          "is_bool": false,
+          "offset": 236,
+          "stride": 4,
+          "type": "int"
+        },
+        "has_env_map": {
+          "array": 0,
+          "bytes": 4,
+          "count": 1,
+          "fmt": "i",
+          "is_bool": false,
+          "offset": 396,
+          "stride": 4,
+          "type": "int"
+        },
+        "has_occlusion_map": {
+          "array": 0,
+          "bytes": 4,
+          "count": 1,
+          "fmt": "i",
+          "is_bool": false,
+          "offset": 232,
+          "stride": 4,
+          "type": "int"
+        },
+        "has_scene_grab": {
+          "array": 0,
+          "bytes": 4,
+          "count": 1,
+          "fmt": "i",
+          "is_bool": false,
+          "offset": 240,
+          "stride": 4,
+          "type": "int"
+        },
+        "hdr_linear_output": {
+          "array": 0,
+          "bytes": 4,
+          "count": 1,
+          "fmt": "i",
+          "is_bool": true,
+          "offset": 1440,
+          "stride": 4,
+          "type": "int"
+        },
+        "horizon": {
+          "array": 0,
+          "bytes": 12,
+          "count": 3,
+          "fmt": "f",
+          "is_bool": false,
+          "offset": 1408,
+          "stride": 12,
+          "type": "vec3"
+        },
+        "ior_value": {
+          "array": 0,
+          "bytes": 4,
+          "count": 1,
+          "fmt": "f",
+          "is_bool": false,
+          "offset": 252,
+          "stride": 4,
+          "type": "float"
+        },
+        "irid_tex_flags": {
+          "array": 0,
+          "bytes": 8,
+          "count": 2,
+          "fmt": "i",
+          "is_bool": false,
+          "offset": 216,
+          "stride": 8,
+          "type": "ivec2"
+        },
+        "iridescence_factor": {
+          "array": 0,
+          "bytes": 4,
+          "count": 1,
+          "fmt": "f",
+          "is_bool": false,
+          "offset": 284,
+          "stride": 4,
+          "type": "float"
+        },
+        "iridescence_ior": {
+          "array": 0,
+          "bytes": 4,
+          "count": 1,
+          "fmt": "f",
+          "is_bool": false,
+          "offset": 288,
+          "stride": 4,
+          "type": "float"
+        },
+        "iridescence_thickness_range": {
+          "array": 0,
+          "bytes": 8,
+          "count": 2,
+          "fmt": "f",
+          "is_bool": false,
+          "offset": 296,
+          "stride": 8,
+          "type": "vec2"
+        },
+        "is_unlit": {
+          "array": 0,
+          "bytes": 4,
+          "count": 1,
+          "fmt": "i",
+          "is_bool": false,
+          "offset": 244,
+          "stride": 4,
+          "type": "int"
+        },
+        "light_color": {
+          "array": 0,
+          "bytes": 12,
+          "count": 3,
+          "fmt": "f",
+          "is_bool": false,
+          "offset": 1376,
+          "stride": 12,
+          "type": "vec3"
+        },
+        "light_dir": {
+          "array": 0,
+          "bytes": 12,
+          "count": 3,
+          "fmt": "f",
+          "is_bool": false,
+          "offset": 1360,
+          "stride": 12,
+          "type": "vec3"
+        },
+        "mirror_enabled": {
+          "array": 0,
+          "bytes": 4,
+          "count": 1,
+          "fmt": "i",
+          "is_bool": true,
+          "offset": 132,
+          "stride": 4,
+          "type": "int"
+        },
+        "mirror_pass": {
+          "array": 0,
+          "bytes": 4,
+          "count": 1,
+          "fmt": "i",
+          "is_bool": true,
+          "offset": 128,
+          "stride": 4,
+          "type": "int"
+        },
+        "normal_scale": {
+          "array": 0,
+          "bytes": 4,
+          "count": 1,
+          "fmt": "f",
+          "is_bool": false,
+          "offset": 1328,
+          "stride": 4,
+          "type": "float"
+        },
+        "occlusion_strength": {
+          "array": 0,
+          "bytes": 4,
+          "count": 1,
+          "fmt": "f",
+          "is_bool": false,
+          "offset": 1336,
+          "stride": 4,
+          "type": "float"
+        },
+        "pbr_enabled": {
+          "array": 0,
+          "bytes": 4,
+          "count": 1,
+          "fmt": "i",
+          "is_bool": true,
+          "offset": 1436,
+          "stride": 4,
+          "type": "int"
+        },
+        "plane_z": {
+          "array": 0,
+          "bytes": 4,
+          "count": 1,
+          "fmt": "f",
+          "is_bool": false,
+          "offset": 136,
+          "stride": 4,
+          "type": "float"
+        },
+        "power": {
+          "array": 0,
+          "bytes": 4,
+          "count": 1,
+          "fmt": "f",
+          "is_bool": false,
+          "offset": 1420,
+          "stride": 4,
+          "type": "float"
+        },
+        "punctual_color_scale": {
+          "array": 32,
+          "bytes": 16,
+          "count": 4,
+          "fmt": "f",
+          "is_bool": false,
+          "offset": 2512,
+          "stride": 16,
+          "type": "vec4"
+        },
+        "punctual_dir_range": {
+          "array": 32,
+          "bytes": 16,
+          "count": 4,
+          "fmt": "f",
+          "is_bool": false,
+          "offset": 2000,
+          "stride": 16,
+          "type": "vec4"
+        },
+        "punctual_light_count": {
+          "array": 0,
+          "bytes": 4,
+          "count": 1,
+          "fmt": "i",
+          "is_bool": false,
+          "offset": 1472,
+          "stride": 4,
+          "type": "int"
+        },
+        "punctual_pos_type": {
+          "array": 32,
+          "bytes": 16,
+          "count": 4,
+          "fmt": "f",
+          "is_bool": false,
+          "offset": 1488,
+          "stride": 16,
+          "type": "vec4"
+        },
+        "punctual_spot_offset": {
+          "array": 32,
+          "bytes": 16,
+          "count": 4,
+          "fmt": "f",
+          "is_bool": false,
+          "offset": 3024,
+          "stride": 16,
+          "type": "vec4"
+        },
+        "shadows_on": {
+          "array": 0,
+          "bytes": 4,
+          "count": 1,
+          "fmt": "i",
+          "is_bool": true,
+          "offset": 1432,
+          "stride": 4,
+          "type": "int"
+        },
+        "sheen_color_factor": {
+          "array": 0,
+          "bytes": 12,
+          "count": 3,
+          "fmt": "f",
+          "is_bool": false,
+          "offset": 352,
+          "stride": 12,
+          "type": "vec3"
+        },
+        "sheen_roughness_factor": {
+          "array": 0,
+          "bytes": 4,
+          "count": 1,
+          "fmt": "f",
+          "is_bool": false,
+          "offset": 364,
+          "stride": 4,
+          "type": "float"
+        },
+        "sheen_tex_flags": {
+          "array": 0,
+          "bytes": 8,
+          "count": 2,
+          "fmt": "i",
+          "is_bool": false,
+          "offset": 192,
+          "stride": 8,
+          "type": "ivec2"
+        },
+        "spec_tex_flags": {
+          "array": 0,
+          "bytes": 8,
+          "count": 2,
+          "fmt": "i",
+          "is_bool": false,
+          "offset": 200,
+          "stride": 8,
+          "type": "ivec2"
+        },
+        "specular_color_factor": {
+          "array": 0,
+          "bytes": 12,
+          "count": 3,
+          "fmt": "f",
+          "is_bool": false,
+          "offset": 384,
+          "stride": 12,
+          "type": "vec3"
+        },
+        "specular_factor": {
+          "array": 0,
+          "bytes": 4,
+          "count": 1,
+          "fmt": "f",
+          "is_bool": false,
+          "offset": 368,
+          "stride": 4,
+          "type": "float"
+        },
+        "sun_matrix": {
+          "array": 0,
+          "bytes": 64,
+          "count": 16,
+          "fmt": "f",
+          "is_bool": false,
+          "offset": 64,
+          "stride": 64,
+          "type": "mat4"
+        },
+        "surface_time": {
+          "array": 0,
+          "bytes": 4,
+          "count": 1,
+          "fmt": "f",
+          "is_bool": false,
+          "offset": 140,
+          "stride": 4,
+          "type": "float"
+        },
+        "tex_flags": {
+          "array": 0,
+          "bytes": 16,
+          "count": 4,
+          "fmt": "i",
+          "is_bool": false,
+          "offset": 160,
+          "stride": 16,
+          "type": "ivec4"
+        },
+        "thickness_factor": {
+          "array": 0,
+          "bytes": 4,
+          "count": 1,
+          "fmt": "f",
+          "is_bool": false,
+          "offset": 264,
+          "stride": 4,
+          "type": "float"
+        },
+        "trans_vol_tex_flags": {
+          "array": 0,
+          "bytes": 8,
+          "count": 2,
+          "fmt": "i",
+          "is_bool": false,
+          "offset": 208,
+          "stride": 8,
+          "type": "ivec2"
+        },
+        "transmission_factor": {
+          "array": 0,
+          "bytes": 4,
+          "count": 1,
+          "fmt": "f",
+          "is_bool": false,
+          "offset": 260,
+          "stride": 4,
+          "type": "float"
+        },
+        "uv_mat": {
+          "array": 19,
+          "bytes": 16,
+          "count": 4,
+          "fmt": "f",
+          "is_bool": false,
+          "offset": 416,
+          "stride": 16,
+          "type": "vec4"
+        },
+        "uv_off": {
+          "array": 19,
+          "bytes": 8,
+          "count": 2,
+          "fmt": "f",
+          "is_bool": false,
+          "offset": 720,
+          "stride": 16,
+          "type": "vec2"
+        },
+        "uv_set": {
+          "array": 19,
+          "bytes": 4,
+          "count": 1,
+          "fmt": "i",
+          "is_bool": false,
+          "offset": 1024,
+          "stride": 16,
+          "type": "int"
+        },
+        "viewport_px": {
+          "array": 0,
+          "bytes": 8,
+          "count": 2,
+          "fmt": "f",
+          "is_bool": false,
+          "offset": 144,
+          "stride": 8,
+          "type": "vec2"
+        },
+        "volume_attenuation": {
+          "array": 0,
+          "bytes": 12,
+          "count": 3,
+          "fmt": "f",
+          "is_bool": false,
+          "offset": 272,
+          "stride": 12,
+          "type": "vec3"
+        }
+      },
+      "vs_entry": "surface_vs",
+      "vs_file": "surface_vert.metal",
+      "vs_has_ubo": true
+    }
+  }
+}

@@ -2,7 +2,8 @@ include LICENSE.txt NOTICE CC-BY-4.0.txt WHAT_CAN_I_DO.md
 recursive-include src/ashen_core/docs *.txt NOTICE
 include AGENTS.md API.md README.md NOTICES.md CONTRIBUTING.md SECURITY.md CHANGELOG.md
 recursive-include tests *.py
-recursive-include src/ashen_core/shaders *.vert *.frag
+recursive-include src/ashen_core/shaders *.vert *.frag *.metal *.json
+include src/ashen_core/_metal_bridge.m
 recursive-include src/ashen_core/docs *.md
 
 include windows-runtime.lock windows-build.lock
