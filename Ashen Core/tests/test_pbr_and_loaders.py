@@ -164,7 +164,7 @@ class PbrAndLoaderTests(unittest.TestCase):
     def test_version_and_pbr_sequence(self):
         import ashen_core
         from ashen_core import render_sequence
-        self.assertEqual(ashen_core.__version__, "0.3.0")
+        self.assertEqual(ashen_core.__version__, "0.3.1")
         scene = Scene(pbr=True, exposure=1.1)
         scene.add(box(1.0, 1.0, 1.0), Material("#d6a856", roughness=0.25, metallic=0.9, clearcoat=0.5))
         with tempfile.TemporaryDirectory() as tmp, Renderer(96, 64, shadow_size=128, samples=1) as renderer:

@@ -32,7 +32,7 @@ from .scene import (
     UVTransform,
 )
 
-__version__ = "0.3.0"
+__version__ = "0.3.1"
 __all__ = [
     "AnimatedGlbAsset", "AnimationClip", "Camera", "EnvironmentMap", "GlbAsset",
     "Instance", "MAX_PUNCTUAL_LIGHTS", "Material", "Mesh", "PunctualLight",
