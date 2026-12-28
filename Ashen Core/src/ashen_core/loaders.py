@@ -16,6 +16,7 @@ import zlib
 import numpy as np
 from PIL import Image, UnidentifiedImageError
 
+from ._gltf_codecs import decode_draco_primitive, decode_meshopt_buffer_views
 from .scene import (
     MAX_ENV_RADIANCE,
     MAX_TEXTURE_DIMENSION,
@@ -54,6 +55,8 @@ SUPPORTED_GLTF_EXTENSIONS = frozenset({
     "KHR_materials_dispersion",
     "KHR_materials_diffuse_transmission",
     "KHR_lights_punctual",
+    "EXT_meshopt_compression",
+    "KHR_draco_mesh_compression",
 })
 
 
@@ -747,7 +750,12 @@ def _require_index(seq, idx, name: str) -> dict:
     return item
 
 
-def _gltf_accessor_array(gltf: dict, bin_blob: bytes, accessor_index: int) -> np.ndarray:
+def _gltf_accessor_array(
+    gltf: dict,
+    bin_blob: bytes,
+    accessor_index: int,
+    decoded_bvs: dict[int, bytes] | None = None,
+) -> np.ndarray:
     acc = _require_index(gltf.get("accessors", []), accessor_index, "accessors")
     if "sparse" in acc:
         raise ValueError("Sparse glTF accessors are not supported")
@@ -768,14 +776,21 @@ def _gltf_accessor_array(gltf: dict, bin_blob: bytes, accessor_index: int) -> np
     if "bufferView" not in acc:
         return np.zeros((count, comps), dtype=dtype) if comps > 1 else np.zeros((count,), dtype=dtype)
 
-    bv = _require_index(gltf.get("bufferViews", []), acc["bufferView"], "bufferViews")
-    buf_idx = bv.get("buffer", 0)
-    if not _is_strict_nonneg_int(buf_idx) or buf_idx != 0:
-        raise ValueError(f"Unsupported glTF buffer index: {buf_idx!r}")
+    bv_idx = acc["bufferView"]
+    bv = _require_index(gltf.get("bufferViews", []), bv_idx, "bufferViews")
+    if decoded_bvs is not None and bv_idx in decoded_bvs:
+        src_blob = decoded_bvs[bv_idx]
+        bv_offset = 0
+        bv_length = len(src_blob)
+    else:
+        src_blob = bin_blob
+        buf_idx = bv.get("buffer", 0)
+        if not _is_strict_nonneg_int(buf_idx) or buf_idx != 0:
+            raise ValueError(f"Unsupported glTF buffer index: {buf_idx!r}")
+        bv_offset = bv.get("byteOffset", 0)
+        bv_length = bv.get("byteLength")
 
-    bv_offset = bv.get("byteOffset", 0)
     acc_offset = acc.get("byteOffset", 0)
-    bv_length = bv.get("byteLength")
     raw_stride = bv.get("byteStride", 0)
     for val, label in (
         (bv_offset, "bufferView.byteOffset"),
@@ -792,40 +807,65 @@ def _gltf_accessor_array(gltf: dict, bin_blob: bytes, accessor_index: int) -> np
         raise ValueError(f"Invalid byteStride {stride} for element size {elem_bytes}")
     offset = bv_offset + acc_offset
     needed = (count - 1) * stride + elem_bytes
-    if bv_offset + bv_length > len(bin_blob) or acc_offset + needed > bv_length or offset + needed > len(bin_blob):
+    if bv_offset + bv_length > len(src_blob) or acc_offset + needed > bv_length or offset + needed > len(src_blob):
         raise ValueError("GLB accessor exceeds bufferView or BIN chunk bounds")
 
     if stride == elem_bytes:
-        arr = np.frombuffer(bin_blob, dtype=dtype, count=count * comps, offset=offset)
-        return arr.reshape((count, comps)).copy() if comps > 1 else arr.copy()
-    out = np.empty((count, comps), dtype=dtype)
-    for i in range(count):
-        base = offset + i * stride
-        out[i] = np.frombuffer(bin_blob, dtype=dtype, count=comps, offset=base)
-    return out if comps > 1 else out.reshape(-1)
+        arr = np.frombuffer(src_blob, dtype=dtype, count=count * comps, offset=offset)
+        out = arr.reshape((count, comps)).copy() if comps > 1 else arr.copy()
+    else:
+        out = np.empty((count, comps), dtype=dtype)
+        for i in range(count):
+            base = offset + i * stride
+            out[i] = np.frombuffer(src_blob, dtype=dtype, count=comps, offset=base)
+        if comps == 1:
+            out = out.reshape(-1)
+
+    if acc.get("normalized", False) and np.issubdtype(out.dtype, np.integer):
+        info = np.iinfo(out.dtype)
+        if np.issubdtype(out.dtype, np.unsignedinteger):
+            out = out.astype(np.float32) / float(info.max)
+        else:
+            out = np.maximum(out.astype(np.float32) / float(info.max), -1.0)
+    return out
 
 
-def _load_gltf_indices(gltf: dict, bin_blob: bytes, accessor_index: int) -> np.ndarray:
+def _load_gltf_indices(
+    gltf: dict,
+    bin_blob: bytes,
+    accessor_index: int,
+    decoded_bvs: dict[int, bytes] | None = None,
+) -> np.ndarray:
     acc = _require_index(gltf.get("accessors", []), accessor_index, "accessors")
     if acc.get("type") != "SCALAR" or acc.get("componentType") not in _GLTF_INDEX_TYPES:
         raise ValueError(
             f"GLB indices accessor must be SCALAR unsigned integer, got type={acc.get('type')!r} componentType={acc.get('componentType')!r}"
         )
-    return _gltf_accessor_array(gltf, bin_blob, accessor_index)
+    return _gltf_accessor_array(gltf, bin_blob, accessor_index, decoded_bvs=decoded_bvs)
 
 
-def _load_gltf_uvs(gltf: dict, bin_blob: bytes, accessor_index: int, attr_name: str = "TEXCOORD_0") -> np.ndarray:
+def _load_gltf_uvs(
+    gltf: dict,
+    bin_blob: bytes,
+    accessor_index: int,
+    attr_name: str = "TEXCOORD_0",
+    decoded_bvs: dict[int, bytes] | None = None,
+) -> np.ndarray:
     acc = _require_index(gltf.get("accessors", []), accessor_index, "accessors")
     comp_type = acc.get("componentType")
     if acc.get("type") != "VEC2" or comp_type not in _GLTF_UV_TYPES:
         raise ValueError(
             f"GLB {attr_name} accessor must be VEC2 float/uint8/uint16, got type={acc.get('type')!r} componentType={comp_type!r}"
         )
-    arr = _gltf_accessor_array(gltf, bin_blob, accessor_index).astype(np.float32)
-    if comp_type == 5121:
-        arr = arr * (1.0 / 255.0)
-    elif comp_type == 5123:
-        arr = arr * (1.0 / 65535.0)
+    raw = _gltf_accessor_array(gltf, bin_blob, accessor_index, decoded_bvs=decoded_bvs)
+    if np.issubdtype(raw.dtype, np.integer):
+        arr = raw.astype(np.float32)
+        if comp_type == 5121:
+            arr = arr * (1.0 / 255.0)
+        elif comp_type == 5123:
+            arr = arr * (1.0 / 65535.0)
+    else:
+        arr = raw.astype(np.float32)
     if not np.all(np.isfinite(arr)):
         raise ValueError(f"GLB {attr_name} contains non-finite values")
     return arr
@@ -1048,6 +1088,7 @@ def load_glb(
     if gltf is None:
         raise ValueError(f"GLB missing JSON chunk: {path}")
     bin_bytes = b"" if bin_blob is None else bin_blob
+    decoded_bvs = decode_meshopt_buffer_views(gltf, bin_bytes)
 
     if "extensionsUsed" in gltf:
         ext_used = gltf["extensionsUsed"]
@@ -1604,11 +1645,17 @@ def load_glb(
     visiting: set[int] = set()
     visits = 0
 
-    def _collect_primitives(mesh_def: dict, linear: np.ndarray, translation: np.ndarray) -> None:
+    def _collect_primitives(
+        mesh_def: dict,
+        linear: np.ndarray,
+        translation: np.ndarray,
+        node_weights: list | None = None,
+    ) -> None:
         nonlocal total_vertices
         prims = mesh_def.get("primitives", [])
         if not isinstance(prims, list):
             raise ValueError("GLB mesh primitives must be a list")
+        morph_weights = node_weights if node_weights is not None else mesh_def.get("weights")
         inv_t: np.ndarray | None = None
         linear_det = 1.0
         checked_inv = False
@@ -1620,12 +1667,20 @@ def load_glb(
             attrs = prim.get("attributes", {})
             if not isinstance(attrs, dict) or "POSITION" not in attrs:
                 continue
-            pos_acc = _require_index(gltf.get("accessors", []), attrs["POSITION"], "accessors")
-            if pos_acc.get("type") != "VEC3":
-                raise ValueError("GLB POSITION accessor must have type VEC3")
-            pos = _gltf_accessor_array(gltf, bin_bytes, attrs["POSITION"]).astype(np.float64)
-            pos_w = (pos @ linear.T + translation).astype(np.float32)
-            nrm_w = None
+            prim_exts = prim.get("extensions")
+            draco_attrs = (
+                decode_draco_primitive(gltf, bin_bytes, prim, decoded_buffer_views=decoded_bvs)
+                if isinstance(prim_exts, dict) and "KHR_draco_mesh_compression" in prim_exts
+                else None
+            )
+            if draco_attrs is not None and "POSITION" in draco_attrs:
+                pos = draco_attrs["POSITION"].astype(np.float64)
+            else:
+                pos_acc = _require_index(gltf.get("accessors", []), attrs["POSITION"], "accessors")
+                if pos_acc.get("type") != "VEC3":
+                    raise ValueError("GLB POSITION accessor must have type VEC3")
+                pos = _gltf_accessor_array(gltf, bin_bytes, attrs["POSITION"], decoded_bvs=decoded_bvs).astype(np.float64)
+            nrm = None
             if ("NORMAL" in attrs or "TANGENT" in attrs) and not checked_inv:
                 checked_inv = True
                 det = float(np.linalg.det(linear))
@@ -1640,21 +1695,50 @@ def load_glb(
             if "NORMAL" in attrs:
                 if inv_t is None:
                     raise ValueError("GLB node has singular transform matrix for NORMAL transformation")
-                nrm_acc = _require_index(gltf.get("accessors", []), attrs["NORMAL"], "accessors")
-                if nrm_acc.get("type") != "VEC3":
-                    raise ValueError("GLB NORMAL accessor must have type VEC3")
-                nrm = _gltf_accessor_array(gltf, bin_bytes, attrs["NORMAL"]).astype(np.float64)
-                if len(nrm) != len(pos_w):
-                    raise ValueError(f"GLB NORMAL count {len(nrm)} must match POSITION count {len(pos_w)}")
-                nrm_w = (nrm @ inv_t.T).astype(np.float32)
+                if draco_attrs is not None and "NORMAL" in draco_attrs:
+                    nrm = draco_attrs["NORMAL"].astype(np.float64)
+                else:
+                    nrm_acc = _require_index(gltf.get("accessors", []), attrs["NORMAL"], "accessors")
+                    if nrm_acc.get("type") != "VEC3":
+                        raise ValueError("GLB NORMAL accessor must have type VEC3")
+                    nrm = _gltf_accessor_array(gltf, bin_bytes, attrs["NORMAL"], decoded_bvs=decoded_bvs).astype(np.float64)
+                if len(nrm) != len(pos):
+                    raise ValueError(f"GLB NORMAL count {len(nrm)} must match POSITION count {len(pos)}")
+            # Apply static glTF 2.0 morph targets (node.weights overrides mesh.weights) before world transform
+            targets = prim.get("targets")
+            if isinstance(targets, list) and targets and isinstance(morph_weights, list) and morph_weights:
+                nrm_morphed = False
+                for ti, target in enumerate(targets):
+                    if ti >= len(morph_weights) or not isinstance(target, dict):
+                        break
+                    w = float(morph_weights[ti])
+                    if abs(w) < 1e-12:
+                        continue
+                    if "POSITION" in target:
+                        dp = _gltf_accessor_array(gltf, bin_bytes, target["POSITION"], decoded_bvs=decoded_bvs).astype(np.float64)
+                        if len(dp) == len(pos):
+                            pos = pos + w * dp
+                    if "NORMAL" in target and nrm is not None:
+                        dn = _gltf_accessor_array(gltf, bin_bytes, target["NORMAL"], decoded_bvs=decoded_bvs).astype(np.float64)
+                        if len(dn) == len(nrm):
+                            nrm = nrm + w * dn
+                            nrm_morphed = True
+                if nrm_morphed and nrm is not None:
+                    nl = np.linalg.norm(nrm, axis=1, keepdims=True)
+                    nrm = np.where(nl > 1e-12, nrm / np.maximum(nl, 1e-12), nrm)
+            pos_w = (pos @ linear.T + translation).astype(np.float32)
+            nrm_w = (nrm @ inv_t.T).astype(np.float32) if nrm is not None else None
             tan_w = None
             if "TANGENT" in attrs:
                 if inv_t is None:
                     raise ValueError("GLB node has singular transform matrix for TANGENT transformation")
-                tan_acc = _require_index(gltf.get("accessors", []), attrs["TANGENT"], "accessors")
-                if tan_acc.get("type") != "VEC4" or tan_acc.get("componentType") != 5126:
-                    raise ValueError("GLB TANGENT accessor must be VEC4 FLOAT (componentType=5126)")
-                tan_raw = _gltf_accessor_array(gltf, bin_bytes, attrs["TANGENT"]).astype(np.float64)
+                if draco_attrs is not None and "TANGENT" in draco_attrs:
+                    tan_raw = draco_attrs["TANGENT"].astype(np.float64)
+                else:
+                    tan_acc = _require_index(gltf.get("accessors", []), attrs["TANGENT"], "accessors")
+                    if tan_acc.get("type") != "VEC4" or tan_acc.get("componentType") != 5126:
+                        raise ValueError("GLB TANGENT accessor must be VEC4 FLOAT (componentType=5126)")
+                    tan_raw = _gltf_accessor_array(gltf, bin_bytes, attrs["TANGENT"], decoded_bvs=decoded_bvs).astype(np.float64)
                 if len(tan_raw) != len(pos_w):
                     raise ValueError(f"GLB TANGENT count {len(tan_raw)} must match POSITION count {len(pos_w)}")
                 if not np.all(np.isfinite(tan_raw)):
@@ -1672,15 +1756,26 @@ def load_glb(
                 tan_w = np.column_stack((txyz_unit, tw_signed)).astype(np.float32)
             uv_w = None
             if "TEXCOORD_0" in attrs:
-                uv_w = _load_gltf_uvs(gltf, bin_bytes, attrs["TEXCOORD_0"], "TEXCOORD_0")
+                if draco_attrs is not None and "TEXCOORD_0" in draco_attrs:
+                    uv_w = draco_attrs["TEXCOORD_0"].astype(np.float32)
+                else:
+                    uv_w = _load_gltf_uvs(gltf, bin_bytes, attrs["TEXCOORD_0"], "TEXCOORD_0", decoded_bvs=decoded_bvs)
                 if len(uv_w) != len(pos_w):
                     raise ValueError(f"GLB TEXCOORD_0 count {len(uv_w)} must match POSITION count {len(pos_w)}")
             uv1_w = None
             if "TEXCOORD_1" in attrs:
-                uv1_w = _load_gltf_uvs(gltf, bin_bytes, attrs["TEXCOORD_1"], "TEXCOORD_1")
+                if draco_attrs is not None and "TEXCOORD_1" in draco_attrs:
+                    uv1_w = draco_attrs["TEXCOORD_1"].astype(np.float32)
+                else:
+                    uv1_w = _load_gltf_uvs(gltf, bin_bytes, attrs["TEXCOORD_1"], "TEXCOORD_1", decoded_bvs=decoded_bvs)
                 if len(uv1_w) != len(pos_w):
                     raise ValueError(f"GLB TEXCOORD_1 count {len(uv1_w)} must match POSITION count {len(pos_w)}")
-            idx = _load_gltf_indices(gltf, bin_bytes, prim["indices"]) if "indices" in prim else None
+            if draco_attrs is not None and "__indices__" in draco_attrs:
+                idx = draco_attrs["__indices__"]
+            elif "indices" in prim:
+                idx = _load_gltf_indices(gltf, bin_bytes, prim["indices"], decoded_bvs=decoded_bvs)
+            else:
+                idx = None
             added = len(idx) if idx is not None else len(pos_w)
             total_vertices += added
             if total_vertices > MAX_MESH_VERTICES:
@@ -1709,7 +1804,7 @@ def load_glb(
                 raise ValueError(f"GLB node {node_idx} world transform overflowed")
             if "mesh" in node:
                 mesh_def = _require_index(meshes, node["mesh"], "meshes")
-                _collect_primitives(mesh_def, world[:3, :3], world[:3, 3])
+                _collect_primitives(mesh_def, world[:3, :3], world[:3, 3], node_weights=node.get("weights"))
             if "extensions" in node:
                 node_exts = node["extensions"]
                 if not isinstance(node_exts, dict):

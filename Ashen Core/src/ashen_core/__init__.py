@@ -4,7 +4,7 @@
 # SUPPORTED_GLTF_EXTENSIONS, load_obj, load_stl, load_glb, load_hdr, load_exr, load_environment,
 # render_video, and encode_mp4.
 """Small 3D graphics engine for calm architectural and sculptural worlds."""
-from .animation import AnimatedGlbAsset, AnimationClip, load_animated_glb
+from .animation import AnimatedGlbAsset, AnimationClip, load_animated_glb, load_animation_clips
 from .geometry import box, cylinder, lathe, prism, ring, triangles
 from .loaders import (
     GlbAsset,
@@ -37,7 +37,7 @@ __all__ = [
     "AnimatedGlbAsset", "AnimationClip", "Camera", "EnvironmentMap", "GlbAsset",
     "Instance", "MAX_PUNCTUAL_LIGHTS", "Material", "Mesh", "PunctualLight",
     "Renderer", "Scene", "Sun", "SUPPORTED_GLTF_EXTENSIONS", "TextureMap",
-    "UVTransform", "box", "cylinder", "encode_mp4", "lathe", "load_animated_glb",
+    "UVTransform", "box", "cylinder", "encode_mp4", "lathe", "load_animated_glb", "load_animation_clips",
     "load_environment", "load_exr", "load_glb", "load_hdr", "load_obj", "load_stl",
     "prism", "render_sequence", "render_video", "ring", "save_png", "triangles",
 ]
