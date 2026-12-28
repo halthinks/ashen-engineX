@@ -14,6 +14,7 @@ from typing import Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
 import numpy as np
 
+from ._gltf_codecs import decode_draco_primitive, decode_meshopt_buffer_views
 from .loaders import load_glb
 from .scene import Material, Mesh, Scene
 
@@ -37,7 +38,12 @@ _TYPE_COUNT = {
 }
 
 
-def _read_accessor(gltf: dict, bin_blob: bytes, accessor_idx: int) -> np.ndarray:
+def _read_accessor(
+    gltf: dict,
+    bin_blob: bytes,
+    accessor_idx: int,
+    decoded_bvs: Optional[Dict[int, bytes]] = None,
+) -> np.ndarray:
     acc = gltf["accessors"][accessor_idx]
     count = int(acc["count"])
     comp_type = int(acc["componentType"])
@@ -49,19 +55,25 @@ def _read_accessor(gltf: dict, bin_blob: bytes, accessor_idx: int) -> np.ndarray
     if "bufferView" not in acc:
         out = np.zeros((count, ncomp), dtype=dtype)
     else:
-        bv = gltf["bufferViews"][acc["bufferView"]]
-        base_offset = int(bv.get("byteOffset", 0)) + int(acc.get("byteOffset", 0))
+        bv_idx = int(acc["bufferView"])
+        bv = gltf["bufferViews"][bv_idx]
+        if decoded_bvs is not None and bv_idx in decoded_bvs:
+            src_blob = decoded_bvs[bv_idx]
+            base_offset = int(acc.get("byteOffset", 0))
+        else:
+            src_blob = bin_blob
+            base_offset = int(bv.get("byteOffset", 0)) + int(acc.get("byteOffset", 0))
         stride = int(bv.get("byteStride", 0))
         elem_size = ncomp * item_bytes
         if stride == 0 or stride == elem_size:
-            raw = memoryview(bin_blob)[base_offset : base_offset + count * elem_size]
+            raw = memoryview(src_blob)[base_offset : base_offset + count * elem_size]
             out = np.frombuffer(raw, dtype=dtype).reshape(count, ncomp).copy()
         else:
             out = np.empty((count, ncomp), dtype=dtype)
             for i in range(count):
                 off = base_offset + i * stride
                 out[i] = np.frombuffer(
-                    bin_blob, dtype=dtype, count=ncomp, offset=off
+                    src_blob, dtype=dtype, count=ncomp, offset=off
                 )
 
     if acc.get("normalized", False) and np.issubdtype(out.dtype, np.integer):
@@ -227,6 +239,9 @@ class _SkinnedPrimitive:
     indices: Optional[np.ndarray]  # (I,) uint32 or None
     joints: Optional[np.ndarray]  # (V, 4) int32 or None
     weights: Optional[np.ndarray]  # (V, 4) float32 or None
+    morph_pos_deltas: Optional[np.ndarray] = None  # (M, V, 3) float32 or None
+    morph_nrm_deltas: Optional[np.ndarray] = None  # (M, V, 3) float32 or None
+    morph_default_weights: Optional[np.ndarray] = None  # (M,) float32 or None
 
 
 class AnimatedGlbAsset:
@@ -379,17 +394,18 @@ class AnimatedGlbAsset:
             return _quat_slerp(ch.values[idx], ch.values[idx + 1], alpha)
         return ((1.0 - alpha) * ch.values[idx] + alpha * ch.values[idx + 1]).astype(np.float32)
 
-    def _evaluate_world_matrices(
+    def _evaluate_pose(
         self,
         clip: Optional[Union[str, int]],
         t: float,
         loop: bool = True,
-    ) -> List[np.ndarray]:
+    ) -> Tuple[List[np.ndarray], Dict[int, np.ndarray]]:
         n = len(self._node_parents)
         ts = [v.copy() for v in self._nodes_t]
         rs = [v.copy() for v in self._nodes_r]
         ss = [v.copy() for v in self._nodes_s]
         animated_nodes = set()
+        morph_weights: Dict[int, np.ndarray] = {}
 
         c = self._resolve_clip(clip)
         if c is not None and c.channels:
@@ -401,13 +417,16 @@ class AnimatedGlbAsset:
                     eval_t = min(max(eval_t, 0.0), c.duration)
             for ch in c.channels:
                 val = self._sample_channel(ch, eval_t)
-                animated_nodes.add(ch.node_idx)
-                if ch.path == "translation":
-                    ts[ch.node_idx] = val
-                elif ch.path == "rotation":
-                    rs[ch.node_idx] = val
-                elif ch.path == "scale":
-                    ss[ch.node_idx] = val
+                if ch.path == "weights":
+                    morph_weights[ch.node_idx] = np.asarray(val, dtype=np.float32).reshape(-1)
+                else:
+                    animated_nodes.add(ch.node_idx)
+                    if ch.path == "translation":
+                        ts[ch.node_idx] = val
+                    elif ch.path == "rotation":
+                        rs[ch.node_idx] = val
+                    elif ch.path == "scale":
+                        ss[ch.node_idx] = val
 
         world: List[np.ndarray] = [np.eye(4, dtype=np.float32)] * n
         for idx in self._topo_order:
@@ -417,7 +436,63 @@ class AnimatedGlbAsset:
                 local = _trs_to_mat4(ts[idx], rs[idx], ss[idx])
             p = self._node_parents[idx]
             world[idx] = (self._axis_conv @ local) if p < 0 else (world[p] @ local)
+        return world, morph_weights
+
+    def _evaluate_world_matrices(
+        self,
+        clip: Optional[Union[str, int]],
+        t: float,
+        loop: bool = True,
+    ) -> List[np.ndarray]:
+        world, _ = self._evaluate_pose(clip, t, loop=loop)
         return world
+
+    def attach_clips_from_glb(
+        self,
+        path: Union[str, Path],
+        *,
+        prefix: Optional[str] = None,
+    ) -> List[str]:
+        """Attach animation clips from a standalone (possibly mesh-less / meshopt) GLB by node name.
+
+        Retargets each animation channel's target node index from the source GLB's
+        node names onto this asset's skeleton/node graph. Returns the list of attached
+        clip names.
+        """
+        src_node_names, src_clips = load_animation_clips(path)
+        lower_map = {name.lower(): idx for name, idx in self._node_name_to_idx.items()}
+        attached: List[str] = []
+        for raw_name, clip_obj in src_clips.items():
+            retargeted: List[_AnimChannel] = []
+            for ch in clip_obj.channels:
+                if not (0 <= ch.node_idx < len(src_node_names)):
+                    continue
+                src_name = src_node_names[ch.node_idx]
+                dst_idx = self._node_name_to_idx.get(src_name)
+                if dst_idx is None:
+                    dst_idx = lower_map.get(src_name.lower())
+                if dst_idx is None:
+                    continue
+                retargeted.append(
+                    _AnimChannel(
+                        node_idx=dst_idx,
+                        path=ch.path,
+                        interpolation=ch.interpolation,
+                        times=ch.times,
+                        values=ch.values,
+                    )
+                )
+            clip_name = f"{prefix}{raw_name}" if prefix else raw_name
+            new_clip = AnimationClip(
+                name=clip_name,
+                duration=clip_obj.duration,
+                channels=retargeted,
+            )
+            self.clips[clip_name] = new_clip
+            if clip_name not in self.clip_names:
+                self.clip_names.append(clip_name)
+            attached.append(clip_name)
+        return attached
 
     def node_world_matrix(
         self,
@@ -452,7 +527,7 @@ class AnimatedGlbAsset:
         material_overrides: Optional[Mapping[str, Material]] = None,
     ) -> List[Tuple[Mesh, Material]]:
         """Evaluate skeletal/node animation at ``t`` seconds and return ``(Mesh, Material)`` pairs."""
-        world = self._evaluate_world_matrices(clip, t, loop=loop)
+        world, anim_morph_weights = self._evaluate_pose(clip, t, loop=loop)
 
         # Precompute joint skinning matrices per skin
         skin_mats: List[np.ndarray] = []
@@ -464,15 +539,38 @@ class AnimatedGlbAsset:
 
         out: List[Tuple[Mesh, Material]] = []
         for prim in self._primitives:
+            base_pos = prim.positions
+            base_nrm = prim.normals
+            # Apply glTF 2.0 morph target deltas in bind space BEFORE skinning
+            if prim.morph_pos_deltas is not None:
+                mw = anim_morph_weights.get(prim.node_idx, prim.morph_default_weights)
+                if mw is not None and np.any(np.abs(mw) > 1e-12):
+                    n_w = min(len(mw), prim.morph_pos_deltas.shape[0])
+                    base_pos = (
+                        base_pos
+                        + np.tensordot(mw[:n_w], prim.morph_pos_deltas[:n_w], axes=([0], [0]))
+                    ).astype(np.float32)
+                    if prim.morph_nrm_deltas is not None and base_nrm is not None:
+                        base_nrm = (
+                            base_nrm
+                            + np.tensordot(mw[:n_w], prim.morph_nrm_deltas[:n_w], axes=([0], [0]))
+                        ).astype(np.float32)
+                        bnl = np.linalg.norm(base_nrm, axis=1, keepdims=True)
+                        base_nrm = np.where(
+                            bnl > 1e-8,
+                            base_nrm / np.maximum(bnl, 1e-8),
+                            np.array([0.0, 1.0, 0.0], dtype=np.float32),
+                        )
+
             if prim.skin_idx is not None and prim.joints is not None and prim.weights is not None:
                 jm = skin_mats[prim.skin_idx]  # (J, 4, 4)
                 gathered = jm[prim.joints]  # (V, 4, 4, 4)
                 blended = np.einsum("vk,vkij->vij", prim.weights, gathered, optimize=True)
                 rot3 = blended[:, :3, :3]  # (V, 3, 3)
                 trans3 = blended[:, :3, 3]  # (V, 3)
-                pos = np.einsum("vij,vj->vi", rot3, prim.positions) + trans3
-                if prim.normals is not None:
-                    nrm = np.einsum("vij,vj->vi", rot3, prim.normals)
+                pos = np.einsum("vij,vj->vi", rot3, base_pos) + trans3
+                if base_nrm is not None:
+                    nrm = np.einsum("vij,vj->vi", rot3, base_nrm)
                     nl = np.linalg.norm(nrm, axis=1, keepdims=True)
                     nrm = np.where(nl > 1e-8, nrm / np.maximum(nl, 1e-8), np.array([0.0, 1.0, 0.0], dtype=np.float32))
                 else:
@@ -488,9 +586,9 @@ class AnimatedGlbAsset:
                 m = world[prim.node_idx]
                 rot3 = m[:3, :3]
                 trans3 = m[:3, 3]
-                pos = (prim.positions @ rot3.T) + trans3
-                if prim.normals is not None:
-                    nrm = prim.normals @ rot3.T
+                pos = (base_pos @ rot3.T) + trans3
+                if base_nrm is not None:
+                    nrm = base_nrm @ rot3.T
                     nl = np.linalg.norm(nrm, axis=1, keepdims=True)
                     nrm = np.where(nl > 1e-8, nrm / np.maximum(nl, 1e-8), np.array([0.0, 1.0, 0.0], dtype=np.float32))
                 else:
@@ -584,15 +682,82 @@ def _parse_glb_chunks(path: Path) -> Tuple[dict, bytes]:
     return gltf_json, bin_blob
 
 
+def _parse_animation_clips(
+    gltf: dict,
+    bin_blob: bytes,
+    decoded_bvs: Dict[int, bytes],
+) -> Tuple[Dict[str, AnimationClip], List[str]]:
+    clips: Dict[str, AnimationClip] = {}
+    clip_order: List[str] = []
+    for ai, anim in enumerate(gltf.get("animations", [])):
+        cname = str(anim.get("name", f"clip_{ai}"))
+        samplers = anim.get("samplers", [])
+        channels: List[_AnimChannel] = []
+        max_t = 0.0
+        for ch in anim.get("channels", []):
+            target = ch.get("target", {})
+            if "node" not in target:
+                continue
+            path_name = str(target.get("path", ""))
+            if path_name not in ("translation", "rotation", "scale", "weights"):
+                continue
+            sampler = samplers[int(ch["sampler"])]
+            times = _read_accessor(
+                gltf, bin_blob, int(sampler["input"]), decoded_bvs=decoded_bvs
+            ).astype(np.float32)
+            values = _read_accessor(
+                gltf, bin_blob, int(sampler["output"]), decoded_bvs=decoded_bvs
+            ).astype(np.float32)
+            interp = str(sampler.get("interpolation", "LINEAR"))
+            if len(times) > 0:
+                if interp == "CUBICSPLINE":
+                    values = values.reshape(len(times), 3, -1)
+                elif path_name == "weights":
+                    values = values.reshape(len(times), -1)
+                max_t = max(max_t, float(times[-1]))
+            channels.append(
+                _AnimChannel(
+                    node_idx=int(target["node"]),
+                    path=path_name,
+                    interpolation=interp,
+                    times=times,
+                    values=values,
+                )
+            )
+        clip_obj = AnimationClip(name=cname, duration=max_t, channels=channels)
+        clips[cname] = clip_obj
+        clip_order.append(cname)
+    return clips, clip_order
+
+
+def load_animation_clips(path: Union[str, Path]) -> Tuple[List[str], Dict[str, AnimationClip]]:
+    """Load animation clips from a standalone (possibly mesh-less / meshopt-compressed) GLB.
+
+    Returns ``(node_names, clips_by_name)`` without requiring triangle geometry.
+    """
+    p = Path(path)
+    gltf, bin_blob = _parse_glb_chunks(p)
+    decoded_bvs = decode_meshopt_buffer_views(gltf, bin_blob)
+    node_names = [
+        str(node.get("name", f"node_{i}"))
+        for i, node in enumerate(gltf.get("nodes", []))
+    ]
+    clips, _ = _parse_animation_clips(gltf, bin_blob, decoded_bvs)
+    return node_names, clips
+
+
 def load_animated_glb(path: Union[str, Path], *, y_up_to_z_up: bool = True) -> AnimatedGlbAsset:
     """Load a rigged/animated glTF 2.0 binary (``.glb``) asset.
 
     Decodes full PBR materials (including all 19 KHR material extensions) via
     ``load_glb()`` while preserving bind-pose vertex attributes, ``JOINTS_0``,
-    ``WEIGHTS_0``, ``skins``, and ``animations`` for per-frame skinning.
+    ``WEIGHTS_0``, morph targets, ``skins``, and ``animations`` for per-frame
+    skinning and morph-target blending. Transparently supports
+    ``EXT_meshopt_compression`` and ``KHR_draco_mesh_compression``.
     """
     p = Path(path)
     gltf, bin_blob = _parse_glb_chunks(p)
+    decoded_bvs = decode_meshopt_buffer_views(gltf, bin_blob)
 
     # Decode full PBR + KHR materials using existing load_glb()
     static_asset = load_glb(str(p))
@@ -629,7 +794,9 @@ def load_animated_glb(path: Union[str, Path], *, y_up_to_z_up: bool = True) -> A
     for skin in gltf.get("skins", []):
         joints = [int(j) for j in skin.get("joints", [])]
         if "inverseBindMatrices" in skin:
-            raw_ibm = _read_accessor(gltf, bin_blob, int(skin["inverseBindMatrices"]))
+            raw_ibm = _read_accessor(
+                gltf, bin_blob, int(skin["inverseBindMatrices"]), decoded_bvs=decoded_bvs
+            )
             ibms = raw_ibm.astype(np.float32).reshape(-1, 4, 4).transpose(0, 2, 1).copy()
         else:
             ibms = np.broadcast_to(np.eye(4, dtype=np.float32), (len(joints), 4, 4)).copy()
@@ -662,46 +829,86 @@ def load_animated_glb(path: Union[str, Path], *, y_up_to_z_up: bool = True) -> A
         node = nodes_raw[ni]
         mesh_def = meshes_raw[int(node["mesh"])]
         skin_idx = int(node["skin"]) if "skin" in node else None
+        raw_default_mw = node.get("weights", mesh_def.get("weights"))
         for prim in mesh_def.get("primitives", []):
             if int(prim.get("mode", 4)) != 4:
                 continue
             attrs = prim.get("attributes", {})
             if "POSITION" not in attrs:
                 continue
-            pos = _read_accessor(gltf, bin_blob, int(attrs["POSITION"])).astype(np.float32)
-            nrm = (
-                _read_accessor(gltf, bin_blob, int(attrs["NORMAL"])).astype(np.float32)
-                if "NORMAL" in attrs
+            prim_exts = prim.get("extensions")
+            draco_attrs = (
+                decode_draco_primitive(gltf, bin_blob, prim, decoded_buffer_views=decoded_bvs)
+                if isinstance(prim_exts, dict) and "KHR_draco_mesh_compression" in prim_exts
                 else None
             )
-            uv0 = (
-                _read_accessor(gltf, bin_blob, int(attrs["TEXCOORD_0"])).astype(np.float32)
-                if "TEXCOORD_0" in attrs
-                else None
-            )
-            uv1 = (
-                _read_accessor(gltf, bin_blob, int(attrs["TEXCOORD_1"])).astype(np.float32)
-                if "TEXCOORD_1" in attrs
-                else None
-            )
-            tan = (
-                _read_accessor(gltf, bin_blob, int(attrs["TANGENT"])).astype(np.float32)
-                if "TANGENT" in attrs
-                else None
-            )
-            indices = (
-                _read_accessor(gltf, bin_blob, int(prim["indices"])).astype(np.uint32)
-                if "indices" in prim
-                else None
-            )
+
+            def _attr_arr(name: str, as_dtype: type) -> Optional[np.ndarray]:
+                if name not in attrs:
+                    return None
+                if draco_attrs is not None and name in draco_attrs:
+                    return draco_attrs[name].astype(as_dtype)
+                return _read_accessor(
+                    gltf, bin_blob, int(attrs[name]), decoded_bvs=decoded_bvs
+                ).astype(as_dtype)
+
+            pos = _attr_arr("POSITION", np.float32)
+            assert pos is not None
+            nrm = _attr_arr("NORMAL", np.float32)
+            uv0 = _attr_arr("TEXCOORD_0", np.float32)
+            uv1 = _attr_arr("TEXCOORD_1", np.float32)
+            tan = _attr_arr("TANGENT", np.float32)
+            if draco_attrs is not None and "__indices__" in draco_attrs:
+                indices = draco_attrs["__indices__"].astype(np.uint32)
+            elif "indices" in prim:
+                indices = _read_accessor(
+                    gltf, bin_blob, int(prim["indices"]), decoded_bvs=decoded_bvs
+                ).astype(np.uint32)
+            else:
+                indices = None
             if "JOINTS_0" in attrs and "WEIGHTS_0" in attrs:
-                joints = _read_accessor(gltf, bin_blob, int(attrs["JOINTS_0"])).astype(np.int32)
-                weights = _read_accessor(gltf, bin_blob, int(attrs["WEIGHTS_0"])).astype(np.float32)
+                joints = _attr_arr("JOINTS_0", np.int32)
+                weights = _attr_arr("WEIGHTS_0", np.float32)
+                assert joints is not None and weights is not None
                 wsum = np.sum(weights, axis=1, keepdims=True)
                 weights = np.where(wsum > 1e-8, weights / np.maximum(wsum, 1e-8), weights)
             else:
                 joints = None
                 weights = None
+
+            # Parse glTF 2.0 morph targets (POSITION and optional NORMAL deltas)
+            targets_raw = prim.get("targets")
+            morph_pos_deltas: Optional[np.ndarray] = None
+            morph_nrm_deltas: Optional[np.ndarray] = None
+            morph_default_weights: Optional[np.ndarray] = None
+            if isinstance(targets_raw, list) and targets_raw:
+                v_count = len(pos)
+                p_deltas: List[np.ndarray] = []
+                n_deltas: List[np.ndarray] = []
+                has_nrm_delta = False
+                for tgt in targets_raw:
+                    if isinstance(tgt, dict) and "POSITION" in tgt:
+                        dp = _read_accessor(
+                            gltf, bin_blob, int(tgt["POSITION"]), decoded_bvs=decoded_bvs
+                        ).astype(np.float32)
+                    else:
+                        dp = np.zeros((v_count, 3), dtype=np.float32)
+                    p_deltas.append(dp)
+                    if isinstance(tgt, dict) and "NORMAL" in tgt:
+                        dn = _read_accessor(
+                            gltf, bin_blob, int(tgt["NORMAL"]), decoded_bvs=decoded_bvs
+                        ).astype(np.float32)
+                        has_nrm_delta = True
+                    else:
+                        dn = np.zeros((v_count, 3), dtype=np.float32)
+                    n_deltas.append(dn)
+                morph_pos_deltas = np.stack(p_deltas, axis=0)
+                if has_nrm_delta:
+                    morph_nrm_deltas = np.stack(n_deltas, axis=0)
+                if isinstance(raw_default_mw, list) and raw_default_mw:
+                    morph_default_weights = np.asarray(raw_default_mw, dtype=np.float32)
+                else:
+                    morph_default_weights = np.zeros(len(targets_raw), dtype=np.float32)
 
             mat_idx = prim.get("material", None)
             if mat_idx is not None and int(mat_idx) < len(gltf_materials):
@@ -724,44 +931,14 @@ def load_animated_glb(path: Union[str, Path], *, y_up_to_z_up: bool = True) -> A
                     indices=indices,
                     joints=joints,
                     weights=weights,
+                    morph_pos_deltas=morph_pos_deltas,
+                    morph_nrm_deltas=morph_nrm_deltas,
+                    morph_default_weights=morph_default_weights,
                 )
             )
 
     # Decode animation clips
-    clips: Dict[str, AnimationClip] = {}
-    clip_order: List[str] = []
-    for ai, anim in enumerate(gltf.get("animations", [])):
-        cname = str(anim.get("name", f"clip_{ai}"))
-        samplers = anim.get("samplers", [])
-        channels: List[_AnimChannel] = []
-        max_t = 0.0
-        for ch in anim.get("channels", []):
-            target = ch.get("target", {})
-            if "node" not in target:
-                continue
-            path_name = str(target.get("path", ""))
-            if path_name not in ("translation", "rotation", "scale"):
-                continue
-            sampler = samplers[int(ch["sampler"])]
-            times = _read_accessor(gltf, bin_blob, int(sampler["input"])).astype(np.float32)
-            values = _read_accessor(gltf, bin_blob, int(sampler["output"])).astype(np.float32)
-            interp = str(sampler.get("interpolation", "LINEAR"))
-            if interp == "CUBICSPLINE":
-                values = values.reshape(len(times), 3, -1)
-            if len(times) > 0:
-                max_t = max(max_t, float(times[-1]))
-            channels.append(
-                _AnimChannel(
-                    node_idx=int(target["node"]),
-                    path=path_name,
-                    interpolation=interp,
-                    times=times,
-                    values=values,
-                )
-            )
-        clip_obj = AnimationClip(name=cname, duration=max_t, channels=channels)
-        clips[cname] = clip_obj
-        clip_order.append(cname)
+    clips, clip_order = _parse_animation_clips(gltf, bin_blob, decoded_bvs)
 
     return AnimatedGlbAsset(
         nodes_t=nodes_t,

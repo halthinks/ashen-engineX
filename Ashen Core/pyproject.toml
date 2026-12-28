@@ -14,6 +14,9 @@ readme = "README.md"
 requires-python = ">=3.10"
 dependencies = ["numpy>=1.24,<3", "moderngl>=5.8,<6", "glcontext>=2.5,<4", "Pillow>=10.0,<14"]
 
+[project.optional-dependencies]
+draco = ["DracoPy>=1.4"]
+
 [project.scripts]
 ashen = "ashen_core.cli:main"
 
