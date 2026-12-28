@@ -1,6 +1,38 @@
-# Ashen Engine
+# Ashen Engine X (`v0.3.0`)
 
-**ashen-engineX 0.3.0 · Native macOS Metal + Zero-Copy IOSurface VideoToolbox / CGL / Headless Linux EGL / Windows WGL, 14-Extension glTF 2.0 GGX PBR & 4K/8K ProRes/NVENC** · Apache-2.0 fork of Ashen Engine adding universal Apple Silicon / Intel macOS OpenGL 4.1 Core (`CGL`, CPython 3.10–3.15+) and headless Linux OpenGL 3.3 Core (`EGL`/`X11`/`OSMesa`) (`ashen doctor`, `scripts/setup_linux.sh`, [LINUX.md](LINUX.md)), backward-compatible Cook-Torrance GGX PBR + clearcoat/emissive + ACES filmic shading, HDR equirectangular `.hdr`/`.exr` environment maps (`EnvironmentMap`, `load_hdr`, `load_exr`), `OBJ`/`STL`/`GLB` 3D mesh & embedded glTF 2.0 PBR/normal/`occlusionTexture`, `TEXCOORD_0`/`TEXCOORD_1` AO lightmaps, `KHR_texture_transform`, `KHR_materials_clearcoat`, `KHR_materials_emissive_strength` (with `RGBA16F` 5-mip Jimenez physical HDR bloom), `TANGENT` (`VEC4` MikkTSpace normal maps), `KHR_materials_ior`, `KHR_materials_transmission` (screen-space & HDR dielectric glass), `KHR_materials_volume` (Beer-Lambert absorption), `KHR_materials_sheen` (Charlie microfiber cloth), `KHR_materials_specular` (dielectric F0/F90 tinting), `KHR_materials_iridescence` (Belcour & Barla thin-film Airy interference), `KHR_materials_unlit`, `KHR_materials_anisotropy` (brushed metal GGX), `KHR_materials_dispersion` (Abbe chromatic prism glass), `KHR_materials_diffuse_transmission` (translucent subsurface scattering), `KHR_lights_punctual` (`directional`/`point`/`spot`), & `alphaMode` (`OPAQUE`/`MASK`/`BLEND`) loaders (`examples/pbr_studio_demo.py`, `examples/glb_prores_studio.py`, `examples/velvet_volume_iridescence_4k_prores.py`, `examples/anisotropy_dispersion_4k_prores.py`, `examples/diffuse_transmission_4k_prores.py`, `examples/emissive_strength_hdr_bloom_4k_prores.py`), zero-PNG direct FFmpeg streaming (`render_video`, `ashen stream`), FFmpeg H.264, HEVC (`hvc1`), and 10-bit ProRes 422 video export (NVIDIA NVENC & macOS Apple Silicon VideoToolbox) (`ashen encode --codec`, `ashen sequence --mp4 --codec`), and zero-disk-bloat 4K/8K HEVC NVENC streaming & GPU benchmarking (`examples/nvenc_8k_stream.py`, `examples/benchmark_gpu_nvenc.py`). Includes `Camera(..., roll=...)` banking, linear-light temporal motion blur (`--subframes 1..128`), BT.709 frame-tagged MP4/MOV export compatible with FFmpeg 5–8, and `glcontext`-safe `ASHEN_GL_BACKEND=x11` support. Verified at **91/91 tests passing** on live NVIDIA Tesla T4 hardware `EGL` (`OpenGL 3.3.0 NVIDIA 595.112.07`) across OpenGL 3.3/4.1 Core's strict 16-sampler hardware budget, sustaining **`70.76 fps` (`1080p`), `60.45 fps` (`4K UHD`, `501.39 MP/s`), and `10.70 fps` (`8K UHD`, `354.84 MP/s`)** raw 14-extension PBR rasterization (`49.38` / `34.74` / `4.67 fps` hardware NVENC) on **NVIDIA RTX PRO 6000 Blackwell**, **`26.88` / `16.10` / `3.27 fps`** raw (`19.11` / `11.63` / `1.68 fps` NVENC) on **NVIDIA L4**, and **`22.52` / `16.11` / `3.26 fps`** raw (`17.92` / `10.91` / `1.66 fps` NVENC) on **NVIDIA Tesla T4**.
+**Cross-platform 3D cinema renderer with native macOS Metal + zero-copy IOSurface VideoToolbox, headless Linux EGL/X11/OSMesa, macOS CGL, and Windows WGL backends.**
+
+Apache-2.0 fork of Ashen Engine adding full 14-extension Khronos glTF 2.0 GGX PBR shading, `RGBA16F` 5-mip Jimenez HDR bloom, `.hdr`/`.exr` equirectangular IBL, and direct zero-PNG 4K/8K H.264, HEVC (`hvc1`), and 10-bit Apple ProRes 422 video export.
+
+## Quick Install (`v0.3.0`)
+
+Download verified release archives (`Ashen-Core-X-0.3.0.zip`, Python wheel, sdist, and `SHA256SUMS.txt`) from [Releases (`v0.3.0`)](https://github.com/halthinks/ashen-engineX/releases/tag/v0.3.0), or install directly from the release tag:
+
+```bash
+pip install "git+https://github.com/halthinks/ashen-engineX.git@v0.3.0#subdirectory=Ashen Core"
+ashen doctor
+```
+
+For headless Linux setup and GPU backend diagnostics, see [LINUX.md](LINUX.md) and `scripts/setup_linux.sh`.
+
+## What's in `v0.3.0`
+
+- **GPU Backends**: Native macOS `Metal.framework` rasterizer (`ASHEN_GL_BACKEND=metal` / `--backend metal`, 13 MSL 2.4 shaders, `0.26s` cold compile), universal Apple Silicon / Intel macOS OpenGL 4.1 Core (`CGL`, CPython 3.10–3.15+), headless Linux OpenGL 3.3 Core (`EGL` / `X11` / `OSMesa`), and Windows `WGL`.
+- **14-Extension Khronos glTF 2.0 PBR & HDR Bloom**: Cook-Torrance GGX PBR + ACES filmic tone mapping within OpenGL Core's 16-sampler hardware budget, covering `KHR_materials_clearcoat`, `KHR_materials_emissive_strength` (with `RGBA16F` 5-mip Jimenez physical HDR bloom), `KHR_texture_transform`, `KHR_lights_punctual` (`directional` / `point` / `spot`), MikkTSpace `TANGENT` `VEC4`, `KHR_materials_ior`, `KHR_materials_transmission`, `KHR_materials_volume` (Beer-Lambert absorption), `KHR_materials_sheen` (Charlie microfiber cloth), `KHR_materials_specular`, `KHR_materials_iridescence` (Belcour & Barla thin-film Airy interference), `KHR_materials_unlit`, `KHR_materials_anisotropy`, `KHR_materials_dispersion` (Abbe chromatic prism glass), and `KHR_materials_diffuse_transmission` (subsurface scattering), plus `TEXCOORD_0`/`TEXCOORD_1` AO lightmaps, `alphaMode` (`OPAQUE` / `MASK` / `BLEND`), and zero-dependency `.hdr` / `.exr` IBL (`EnvironmentMap`, `load_hdr`, `load_exr`).
+- **Zero-Copy Hardware Video Export**: Direct `IOSurface` / `CVPixelBufferPool` / `CVMetalTextureCache` -> `AVAssetWriter` (`VideoToolbox` H.264, HEVC, and 10-bit ProRes 422) on Apple Silicon, plus zero-PNG FFmpeg piping (`render_video`, `ashen stream`, `ashen encode --codec`) with NVIDIA NVENC and BT.709 color tagging, `Camera(..., roll=...)` banking, and linear-light temporal motion blur (`--subframes 1..128`).
+- **Showcases & Benchmarks**: `examples/pbr_studio_demo.py`, `examples/glb_prores_studio.py`, `examples/velvet_volume_iridescence_4k_prores.py`, `examples/anisotropy_dispersion_4k_prores.py`, `examples/diffuse_transmission_4k_prores.py`, `examples/emissive_strength_hdr_bloom_4k_prores.py`, `examples/nvenc_8k_stream.py`, and `examples/benchmark_gpu_nvenc.py`.
+- **Dual-Platform Verification**: Verified at **91/91 tests passing** across all **7/7** `scripts/verify_release.sh` stages on both **Apple Silicon M6 Metal** (`macOS 26.6.2`, CPython `3.15.0`) and **headless Linux EGL** (CPython `3.13.5`), producing byte-identical `Ashen-Core-X-0.3.0.zip`.
+
+## Cross-Platform `full14` Benchmarks (`2048` Shadow, All 14 glTF 2.0 Extensions)
+
+| Platform & Backend | `1080p` Raw / H.264 / HEVC / ProRes | `4K UHD` Raw / H.264 / HEVC / ProRes | `8K UHD` Raw / HEVC / ProRes |
+| :--- | :--- | :--- | :--- |
+| **Apple Silicon M6** (`Metal` + zero-copy `VideoToolbox`) | `89.30` / **`87.90`** / **`76.42`** / **`72.44` fps** | `49.29` / **`52.54`** / **`52.16`** / **`47.57` fps** | `18.15` / **`16.21`** / **`19.40` fps** |
+| **NVIDIA RTX PRO 6000 Blackwell** (`EGL` + `NVENC`) | `70.76` / `49.38` / `48.64` / `46.80` fps | `60.45` / `34.74` / `34.46` / `25.79` fps | `10.70` / `4.67` / — fps |
+| **NVIDIA L4** (`EGL` + `NVENC`) | `26.88` / `19.06` / `19.11` / `16.06` fps | `16.10` / `11.63` / `11.52` / `7.62` fps | `3.27` / `1.68` / — fps |
+| **NVIDIA Tesla T4** (`EGL` + `NVENC`) | `22.52` / `17.92` / `17.71` / `16.46` fps | `16.11` / `10.77` / `10.91` / `6.08` fps | `3.26` / `1.66` / — fps |
+
+*(With `RGBA16F` 5-mip HDR bloom on `--scene full14_bloom`, Apple M6 Metal reaches `131.84 fps` 1080p H.264 VT, `70.43 fps` 4K H.264 VT, and `21.93 fps` 8K ProRes 422 VT.)*
 
 **What would you like the audience to see?** Describe a shot in your own language. You can start with your own idea or try a film below.
 
@@ -36,7 +68,7 @@ If you can’t work on or inspect this PC, explain why. Give one short handoff i
 
 ## Windows · Upstream 0.1.0rc6 baseline (pre-fork)
 
-Use the named upstream assets in [Releases](https://github.com/nkieswetter/ashen-engine/releases/tag/v0.1.0rc6) (note: those upstream `0.1.0rc6` archives predate `ashen-engineX 0.3.0` Linux EGL, PBR, 3D mesh loader, and MP4 features). Have the assistant check the sizes below and compare each ZIP’s SHA-256 with the [owner’s independent fingerprints](https://ashenengine.com/help/ashen-rc6.sha256) and any separate pins before extraction. Stop and [get help](https://ashenengine.com/help/) if anything is missing or different. The named ZIPs include editable source. For a verified Windows setup, skip GitHub’s automatic source archives and Code → Download ZIP.
+Use the named upstream assets in [Releases](https://github.com/nkieswetter/ashen-engine/releases/tag/v0.1.0rc6) (note: those upstream `0.1.0rc6` archives predate `ashen-engineX 0.3.0` macOS Metal, Linux EGL, PBR, 3D mesh loader, and MP4/ProRes features). Have the assistant check the sizes below and compare each ZIP’s SHA-256 with the [owner’s independent fingerprints](https://ashenengine.com/help/ashen-rc6.sha256) and any separate pins before extraction. Stop and [get help](https://ashenengine.com/help/) if anything is missing or different. The named ZIPs include editable source. For a verified Windows setup, skip GitHub’s automatic source archives and Code → Download ZIP.
 
 Core is 2,677,544 bytes. Bridge is 72,111,117 bytes. Allow 1 GB for Core or 5 GB for both and two flights. Use Windows x64, compatible graphics and a supported 64-bit Python 3.14. Built-in graphics can work. Your assistant can check for you.
 
