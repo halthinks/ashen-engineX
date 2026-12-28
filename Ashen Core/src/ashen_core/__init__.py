@@ -1,6 +1,10 @@
 # Modified in 2026 by halthinks (ashen-engineX 0.3.0) from Ashen Core 0.1.0rc6:
-# exported TextureMap, EnvironmentMap, UVTransform, PunctualLight, MAX_PUNCTUAL_LIGHTS, GlbAsset, SUPPORTED_GLTF_EXTENSIONS, load_obj, load_stl, load_glb, load_hdr, load_exr, load_environment, render_video, and encode_mp4; bumped __version__ to 0.3.0.
+# exported glTF 2.0 skeletal animation (AnimatedGlbAsset, AnimationClip, load_animated_glb),
+# TextureMap, EnvironmentMap, UVTransform, PunctualLight, MAX_PUNCTUAL_LIGHTS, GlbAsset,
+# SUPPORTED_GLTF_EXTENSIONS, load_obj, load_stl, load_glb, load_hdr, load_exr, load_environment,
+# render_video, and encode_mp4.
 """Small 3D graphics engine for calm architectural and sculptural worlds."""
+from .animation import AnimatedGlbAsset, AnimationClip, load_animated_glb
 from .geometry import box, cylinder, lathe, prism, ring, triangles
 from .loaders import (
     GlbAsset,
@@ -30,10 +34,10 @@ from .scene import (
 
 __version__ = "0.3.0"
 __all__ = [
-    "Camera", "EnvironmentMap", "GlbAsset", "Instance", "MAX_PUNCTUAL_LIGHTS",
-    "Material", "Mesh", "PunctualLight", "Renderer", "Scene", "Sun",
-    "SUPPORTED_GLTF_EXTENSIONS", "TextureMap", "UVTransform",
-    "box", "cylinder", "encode_mp4", "lathe", "load_environment", "load_exr", "load_glb",
-    "load_hdr", "load_obj", "load_stl", "prism", "render_sequence", "render_video",
-    "ring", "save_png", "triangles",
+    "AnimatedGlbAsset", "AnimationClip", "Camera", "EnvironmentMap", "GlbAsset",
+    "Instance", "MAX_PUNCTUAL_LIGHTS", "Material", "Mesh", "PunctualLight",
+    "Renderer", "Scene", "Sun", "SUPPORTED_GLTF_EXTENSIONS", "TextureMap",
+    "UVTransform", "box", "cylinder", "encode_mp4", "lathe", "load_animated_glb",
+    "load_environment", "load_exr", "load_glb", "load_hdr", "load_obj", "load_stl",
+    "prism", "render_sequence", "render_video", "ring", "save_png", "triangles",
 ]
